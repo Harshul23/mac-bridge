@@ -1,4 +1,6 @@
 import json
+import os
+import re
 import subprocess
 import threading
 import time
@@ -11,6 +13,24 @@ PORT = 8765
 
 WORKSPACE = Path.home().joinpath("agent-workspace").resolve()
 WORKSPACE.mkdir(parents=True, exist_ok=True)
+
+# --- Antigravity build requests (BUILD: issues) ---
+# Headless Antigravity CLI (`agy -p`). Install: https://antigravity.google/docs/getting-started/
+AGY = Path(os.environ.get("MACBRIDGE_AGY", str(Path.home() / ".local/bin/agy")))
+BUILD_ROOT = WORKSPACE / "projects"
+BUILD_ROOT.mkdir(parents=True, exist_ok=True)
+BUILD_TIMEOUT_MIN = 30
+# Never auto-approve everything. `auto` needs the CLI terminal sandbox; accept-edits is the default.
+AGY_MODE = os.environ.get("MACBRIDGE_AGY_MODE", "accept-edits")
+if AGY_MODE not in ("accept-edits", "plan", "auto"):
+    raise SystemExit("MACBRIDGE_AGY_MODE must be one of: accept-edits, plan, auto")
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+BUILD_PREAMBLE = (
+    "Work only inside the current directory and create or edit files only here. "
+    "Do not push to any remote, publish anything, or use credentials. "
+    "When done, end with a short summary of what you built and how to run it.\n\nProject request:\n"
+)
+_build_lock = threading.Lock()
 
 # Update project paths below if yours live outside ~/Projects
 OCTO_DIR = Path.home() / "Projects/Octo-CLI"
@@ -32,6 +52,8 @@ ALLOWED_ACTIONS: dict[str, list[str]] = {
     "read_clipboard": ["/usr/bin/pbpaste"],
     "open_workspace": ["/usr/bin/open", str(WORKSPACE)],
     "list_workspace": ["/bin/ls", "-la", str(WORKSPACE)],
+    "list_projects": ["/bin/ls", "-la", str(BUILD_ROOT)],
+    "agy_version": [str(AGY), "--version"],
 
     # --- Dev Repos (Octo-CLI & Lowkey) ---
     "git_status_octo": ["/usr/bin/git", "-C", str(OCTO_DIR), "status", "-sb"],
@@ -105,28 +127,127 @@ def execute_issue(title: str, body: str) -> str:
         content = target.read_text(encoding="utf-8", errors="replace")[:3500]
         return f"```\n{content or '(empty file)'}\n```"
 
-    return "Ignored: title must start with `RUN:`, `NOTE:`, or `READ:`."
+    return "Ignored: title must start with `RUN:`, `NOTE:`, `READ:`, or `BUILD:`."
 
 
-def process_issue(number: str, author: str, title: str, body: str, source: str) -> None:
+def gh_comment(number: str, body: str) -> None:
+    run_cmd(["gh", "issue", "comment", number, "--repo", REPO, "--body", body])
+
+
+def run_build(number: str, slug: str, request: str) -> None:
+    """Runs in its own thread. The issue is already closed (claimed) before this starts."""
+    try:
+        project = BUILD_ROOT / slug
+        project.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            str(AGY), "-p", BUILD_PREAMBLE + request,
+            "--mode", AGY_MODE,
+            "--sandbox",
+            "--disable-slash-commands",
+            "--output-format", "json",
+            "--print-timeout", f"{BUILD_TIMEOUT_MIN}m",
+        ]
+        print(f"[#{number}] BUILD {slug} starting (mode={AGY_MODE})", flush=True)
+        res = subprocess.run(
+            cmd, cwd=project, shell=False, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=BUILD_TIMEOUT_MIN * 60 + 60,
+        )
+        status, text = "UNKNOWN", res.stdout.strip()
+        try:
+            env = json.loads(res.stdout)
+            status = env.get("status", "UNKNOWN")
+            text = (env.get("response") or env.get("error") or "").strip()
+        except ValueError:
+            pass
+        notes = res.stderr.strip()[-800:]
+        reply = (
+            f"BUILD RESULT `{slug}`: status {status}, exit {res.returncode}, in `~/agent-workspace/projects/{slug}`.\n"
+            f"```\n{(text or '(no response)')[-2500:]}\n```"
+        )
+        if notes:
+            # Headless mode soft-denies actions needing approval (exit 0) and says so on stderr.
+            reply += f"\nCLI notices (stderr):\n```\n{notes}\n```"
+    except Exception as err:
+        reply = f"BUILD RESULT `{slug}` failed: {err}"
+    try:
+        gh_comment(number, reply)
+        print(f"[#{number}] BUILD reported.", flush=True)
+    except Exception as err:
+        print(f"[#{number}] BUILD finished but comment failed: {err}", flush=True)
+    finally:
+        _build_lock.release()
+        # Start any BUILD issue that arrived while the lock was busy, now instead of in <=5 min.
+        threading.Thread(target=catch_up_sweep, args=("build-done",), daemon=True).start()
+
+
+def process_issue(number: str, source: str) -> None:
     with _lock:
         if number in _in_flight:
             return
         _in_flight.add(number)
 
+    build_started = False
+    build_slot = False
     try:
+        # Never trust webhook payload fields: re-read the issue from GitHub.
+        issue = json.loads(run_cmd([
+            "gh", "issue", "view", number, "--repo", REPO,
+            "--json", "state,title,body,author",
+        ]))
+        if issue.get("state") != "OPEN":
+            return
+        author = (issue.get("author") or {}).get("login", "")
+        title = issue.get("title", "")
+        body = issue.get("body") or ""
+
+        reply = None
+        slug = ""
         if author.lower() != ALLOWED_AUTHOR.lower():
             reply = f"Rejected: unauthorized author `{author}`."
-        else:
+        elif title.startswith("BUILD:"):
+            slug = title.removeprefix("BUILD:").strip()
+            if not SLUG_RE.match(slug):
+                reply = "Rejected: title must be `BUILD: <slug>` with a lowercase slug (a-z, 0-9, dashes, max 40)."
+            elif not body.strip():
+                reply = "Rejected: BUILD needs the project request in the issue body."
+            elif len(body) > 20000:
+                reply = "Rejected: request body over 20000 characters."
+            elif not AGY.is_file():
+                reply = f"Rejected: Antigravity CLI not found at `{AGY}`. Set MACBRIDGE_AGY."
+            elif not _build_lock.acquire(blocking=False):
+                print(f"[#{number}] BUILD busy, leaving open for the next sweep.", flush=True)
+                return
+            else:
+                build_slot = True
+
+        if slug and reply is None:
+            # BUILD only: claim first (close with "Accepted") BEFORE running, so a failed
+            # comment/close can never replay a long build. If this fails, nothing runs.
+            run_cmd(["gh", "issue", "close", number, "--repo", REPO,
+                     "--comment", "Accepted. Result follows in a new comment starting with `BUILD RESULT`."])
+            print(f"[#{number}] ({source}) -> {title}", flush=True)
+            threading.Thread(target=run_build, args=(number, slug, body), daemon=True).start()
+            build_started = True
+            return
+
+        if slug and reply is not None:
+            # Rejected BUILD: nothing runs, so close with the reason in one step.
+            run_cmd(["gh", "issue", "close", number, "--repo", REPO, "--comment", reply])
+            return
+
+        # RUN:/NOTE:/READ:/ignored: original order, comment THEN close, so callers
+        # waiting for the issue to close always find the result already posted.
+        if reply is None:
             print(f"[#{number}] ({source}) -> {title}", flush=True)
             reply = execute_issue(title, body)
-
-        run_cmd(["gh", "issue", "comment", number, "--repo", REPO, "--body", reply])
+        gh_comment(number, reply)
         run_cmd(["gh", "issue", "close", number, "--repo", REPO])
         print(f"[#{number}] Done & closed.", flush=True)
     except Exception as err:
         print(f"[#{number}] Error: {err}", flush=True)
     finally:
+        if build_slot and not build_started:
+            _build_lock.release()
         with _lock:
             _in_flight.discard(number)
 
@@ -137,20 +258,14 @@ def catch_up_sweep(reason: str) -> None:
             "gh", "issue", "list",
             "--repo", REPO,
             "--state", "open",
-            "--json", "number,title,body,author",
+            "--json", "number",
             "--limit", "15",
         ])
         issues = json.loads(raw or "[]")
         if issues:
             print(f"[Sweep:{reason}] Found {len(issues)} open issue(s).", flush=True)
         for issue in reversed(issues):
-            process_issue(
-                number=str(issue["number"]),
-                author=issue.get("author", {}).get("login", ""),
-                title=issue.get("title", ""),
-                body=issue.get("body") or "",
-                source=f"sweep:{reason}",
-            )
+            process_issue(str(issue["number"]), f"sweep:{reason}")
     except Exception as err:
         print(f"[Sweep:{reason}] Failed: {err}", flush=True)
 
@@ -202,13 +317,7 @@ class WebhookHandler(BaseHTTPRequestHandler):
         issue = payload.get("issue", {})
         threading.Thread(
             target=process_issue,
-            args=(
-                str(issue.get("number", "")),
-                issue.get("user", {}).get("login", ""),
-                issue.get("title", ""),
-                issue.get("body") or "",
-                "webhook",
-            ),
+            args=(str(issue.get("number", "")), "webhook"),
             daemon=True,
         ).start()
 
