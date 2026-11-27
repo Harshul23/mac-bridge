@@ -30,6 +30,9 @@ BUILD_PREAMBLE = (
     "Do not push to any remote, publish anything, or use credentials. "
     "When done, end with a short summary of what you built and how to run it.\n\nProject request:\n"
 )
+MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,59}$")
+OPEN_RE = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+){0,3}\.html?$")
+OPEN_BIN = "/usr/bin/open"
 _build_lock = threading.Lock()
 
 # Update project paths below if yours live outside ~/Projects
@@ -54,6 +57,7 @@ ALLOWED_ACTIONS: dict[str, list[str]] = {
     "list_workspace": ["/bin/ls", "-la", str(WORKSPACE)],
     "list_projects": ["/bin/ls", "-la", str(BUILD_ROOT)],
     "agy_version": [str(AGY), "--version"],
+    "agy_models": [str(AGY), "models"],
 
     # --- Dev Repos (Octo-CLI & Lowkey) ---
     "git_status_octo": ["/usr/bin/git", "-C", str(OCTO_DIR), "status", "-sb"],
@@ -134,7 +138,52 @@ def gh_comment(number: str, body: str) -> None:
     run_cmd(["gh", "issue", "comment", number, "--repo", REPO, "--body", body])
 
 
-def run_build(number: str, slug: str, request: str) -> None:
+def parse_build_body(body: str) -> tuple[str, str, str]:
+    """Optional leading directive lines: `MODEL: <slug>` and `OPEN: <relative .html file>`.
+    Returns (model, open_rel, request). Raises ValueError with a user-facing reason."""
+    model, open_rel = "", ""
+    lines = body.strip().splitlines()
+    while lines:
+        line = lines[0].strip()
+        if line.startswith("MODEL:"):
+            model = line.removeprefix("MODEL:").strip()
+            if not MODEL_RE.match(model):
+                raise ValueError("MODEL must look like `gemini-4-hydrogen-low` (lowercase letters, digits, dots, dashes).")
+        elif line.startswith("OPEN:"):
+            open_rel = line.removeprefix("OPEN:").strip()
+            if not OPEN_RE.match(open_rel) or ".." in open_rel.split("/"):
+                raise ValueError("OPEN must be a relative .html/.htm path inside the project (letters, digits, . _ - and /).")
+        elif not line:
+            pass
+        else:
+            break
+        lines.pop(0)
+    request = "\n".join(lines).strip()
+    if not request:
+        raise ValueError("BUILD needs the project request in the issue body.")
+    return model, open_rel, request
+
+
+def open_project_page(project: Path, rel: str) -> str:
+    """Open ONE generated local HTML file in the default browser. No server, no shell."""
+    root = project.resolve()
+    target = (root / rel)
+    # Refuse any symlink along the path, then confirm the real path stays inside the project.
+    cur = root
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return f"Not opened: `{rel}` passes through a symlink."
+    real = target.resolve()
+    if root not in real.parents:
+        return f"Not opened: `{rel}` is outside the project folder."
+    if not real.is_file() or real.suffix.lower() not in (".html", ".htm"):
+        return f"Not opened: `{rel}` was not created as an HTML file."
+    run_cmd([OPEN_BIN, str(real)], timeout=15)
+    return f"Opened `{real}` in the default browser (local file, no server)."
+
+
+def run_build(number: str, slug: str, request: str, model: str = "", open_rel: str = "") -> None:
     """Runs in its own thread. The issue is already closed (claimed) before this starts."""
     try:
         project = BUILD_ROOT / slug
@@ -147,6 +196,9 @@ def run_build(number: str, slug: str, request: str) -> None:
             "--output-format", "json",
             "--print-timeout", f"{BUILD_TIMEOUT_MIN}m",
         ]
+        if model:
+            # Unknown models make agy exit non-zero (documented), so no silent fallback.
+            cmd += ["--model", model]
         print(f"[#{number}] BUILD {slug} starting (mode={AGY_MODE})", flush=True)
         res = subprocess.run(
             cmd, cwd=project, shell=False, stdin=subprocess.DEVNULL,
@@ -164,6 +216,15 @@ def run_build(number: str, slug: str, request: str) -> None:
             f"BUILD RESULT `{slug}`: status {status}, exit {res.returncode}, in `~/agent-workspace/projects/{slug}`.\n"
             f"```\n{(text or '(no response)')[-2500:]}\n```"
         )
+        reply += f"\nModel: `{model or 'agy default'}`."
+        if open_rel:
+            if status == "SUCCESS" and res.returncode == 0:
+                try:
+                    reply += "\n" + open_project_page(project, open_rel)
+                except Exception as err:
+                    reply += f"\nNot opened: {err}"
+            else:
+                reply += "\nNot opened: build did not finish with SUCCESS."
         if notes:
             # Headless mode soft-denies actions needing approval (exit 0) and says so on stderr.
             reply += f"\nCLI notices (stderr):\n```\n{notes}\n```"
@@ -202,14 +263,20 @@ def process_issue(number: str, source: str) -> None:
 
         reply = None
         slug = ""
+        model = open_rel = request = ""
         if author.lower() != ALLOWED_AUTHOR.lower():
             reply = f"Rejected: unauthorized author `{author}`."
         elif title.startswith("BUILD:"):
             slug = title.removeprefix("BUILD:").strip()
-            if not SLUG_RE.match(slug):
+            try:
+                model, open_rel, request = parse_build_body(body) if SLUG_RE.match(slug) else ("", "", "")
+            except ValueError as err:
+                model, open_rel, request = "", "", ""
+                reply = f"Rejected: {err}"
+            if reply is not None:
+                pass
+            elif not SLUG_RE.match(slug):
                 reply = "Rejected: title must be `BUILD: <slug>` with a lowercase slug (a-z, 0-9, dashes, max 40)."
-            elif not body.strip():
-                reply = "Rejected: BUILD needs the project request in the issue body."
             elif len(body) > 20000:
                 reply = "Rejected: request body over 20000 characters."
             elif not AGY.is_file():
@@ -226,7 +293,7 @@ def process_issue(number: str, source: str) -> None:
             run_cmd(["gh", "issue", "close", number, "--repo", REPO,
                      "--comment", "Accepted. Result follows in a new comment starting with `BUILD RESULT`."])
             print(f"[#{number}] ({source}) -> {title}", flush=True)
-            threading.Thread(target=run_build, args=(number, slug, body), daemon=True).start()
+            threading.Thread(target=run_build, args=(number, slug, request, model, open_rel), daemon=True).start()
             build_started = True
             return
 

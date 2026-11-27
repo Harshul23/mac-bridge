@@ -19,3 +19,15 @@ Other new actions: `list_projects`, `agy_version`.
 Worker setup for builds: install the Antigravity CLI and sign in once interactively (`agy`, trust prompts, auth) before the first `BUILD:`. Set `MACBRIDGE_AGY` if `agy` is not at `~/.local/bin/agy`. `MACBRIDGE_AGY_MODE` can be `accept-edits` (default), `plan` or `auto`. The worker never passes `--dangerously-skip-permissions`.
 
 Limits to know (from the Antigravity headless docs, https://antigravity.google/docs/cli/headless): in headless mode any action that needs approval it cannot get is soft-denied. The run still exits 0 and the reason goes to stderr, which the worker posts as "CLI notices". With `accept-edits`, file creation and edits in the project folder are approved but terminal commands (npm install, running tests) are NOT, so expect files only. To let commands run, either set `MACBRIDGE_AGY_MODE=auto` (sandboxed commands run automatically; needs the terminal sandbox and a personal account) or add narrow `permissions.allow` rules in `~/.gemini/antigravity-cli/settings.json`. Not enabled by this change.
+
+### Model and browser options for `BUILD:` (optional leading lines in the issue body)
+
+```
+MODEL: gemini-4-hydrogen-low
+OPEN: index.html
+<project request...>
+```
+
+- `MODEL: <slug>` is passed as `agy --model <slug>` (documented flag, https://antigravity.google/docs/cli/headless). An unknown slug makes `agy` exit non-zero instead of falling back, and the result comment says which model was requested. Run `RUN: agy_models` first to see the slugs your installed `agy` offers. Without a `MODEL:` line the `agy` default model is used.
+- `OPEN: <relative .html file>` opens that one generated file in the default browser after a build that finished with status SUCCESS. Only a relative `.html`/`.htm` path inside `~/agent-workspace/projects/<slug>` is accepted (no `..`, no symlinks, must exist). It is opened as a local file with `/usr/bin/open`: no web server is started and the agent still cannot run terminal commands (accept-edits mode is unchanged). Caveat: the generated page's JavaScript runs in your browser, so only use `OPEN:` for prompts you wrote.
+- New read-only action: `RUN: agy_models`.
