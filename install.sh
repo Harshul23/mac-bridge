@@ -63,6 +63,27 @@ Path(out_path).write_text(json.dumps({
     "agy_bin": agy_bin,
     "workspace": workspace,
     "allowed_projects": {},
+    # CMD: profiles (see README "Terminal commands"). Existing installs: this file is
+    # never overwritten, so paste this block from the README to enable CMD:.
+    "allowed_commands": {
+        "npm_install": {"argv": ["npm", "install"], "cwd": "builds", "project_arg": True, "timeout": 900},
+        "npm_run": {"argv": ["npm", "run"], "cwd": "builds", "project_arg": True, "timeout": 600,
+                    "args": {"regex": "^[A-Za-z0-9:_-]+$", "max": 2}},
+        "git_clone": {"argv": ["git", "clone"], "cwd": "builds", "timeout": 600,
+                      "args": {"regex": r"^(https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(\.git)?|[A-Za-z0-9][A-Za-z0-9._-]{0,79})$", "max": 2}},
+        "git_status": {"argv": ["git", "status", "-sb"], "cwd": "builds", "project_arg": True},
+        "git_diff": {"argv": ["git", "diff", "--stat"], "cwd": "builds", "project_arg": True},
+        "git_pull": {"argv": ["git", "pull", "--ff-only"], "cwd": "builds", "project_arg": True, "timeout": 300},
+        "git_switch": {"argv": ["git", "switch"], "cwd": "builds", "project_arg": True,
+                       "args": {"regex": "^(-c|--create|[A-Za-z0-9][A-Za-z0-9._/-]{0,79})$", "max": 2}},
+        "git_add": {"argv": ["git", "add"], "cwd": "builds", "project_arg": True,
+                    "args": {"regex": "^(-A|\\.|[A-Za-z0-9][A-Za-z0-9._/-]{0,119})$", "max": 8}},
+        "git_commit": {"argv": ["git", "commit", "-m"], "cwd": "builds", "project_arg": True,
+                       "join_args": True,
+                       "args": {"regex": r"^[\w .,;:'\"()/#&+-]{1,200}$", "max": 1}, "timeout": 120},
+        # Pushes the current branch to origin only (no force, no arbitrary remote/refspec).
+        "git_push": {"argv": ["git", "push", "-u", "origin", "HEAD"], "cwd": "builds", "project_arg": True, "timeout": 300},
+    },
 }, indent=2) + "\n", encoding="utf-8")
 PY
 else
