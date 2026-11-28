@@ -1,15 +1,55 @@
+from __future__ import annotations
+
 import json
 import os
 import re
+import shlex
 import shutil
-import signal
 import subprocess
+import sys
 import threading
 import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+from redaction import redact_text
+
 CONFIG_PATH = Path.home() / ".config/mac-bridge/config.json"
+STATE_DIR = Path.home() / ".local/state/mac-bridge"
+LOCK_DIR = STATE_DIR / "locks"
+TASKS_DIR = STATE_DIR / "tasks"
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPORTER_SCRIPT = SCRIPT_DIR / "report_result.py"
+
+VALID_APPROVAL_MODES = ("default", "auto_edit", "yolo", "plan")
+BRIDGE_LABELS = {
+    "bridge:queued": ("fbca04", "Queued for Mac Bridge"),
+    "bridge:running": ("0e8a16", "Interactive Gemini CLI session running"),
+    "bridge:done": ("1d76db", "Mac Bridge session completed"),
+    "bridge:failed": ("d93f0b", "Mac Bridge session failed"),
+}
+TERMINAL_LABELS = {"bridge:running", "bridge:done", "bridge:failed"}
+MAX_PROMPT_CHARS = 20000
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def _write_private_file(path: Path, content: str, mode: int = 0o600) -> None:
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
 
 
 def load_config() -> dict:
@@ -36,51 +76,33 @@ PORT: int = int(os.environ.get("MACBRIDGE_PORT", _cfg.get("port", 8765)))
 WORKSPACE = Path(os.environ.get("MACBRIDGE_WORKSPACE", _cfg.get("workspace", "~/agent-workspace"))).expanduser().resolve()
 WORKSPACE.mkdir(parents=True, exist_ok=True)
 
-# --- Antigravity build requests (BUILD: issues) ---
-# Headless Antigravity CLI (`agy -p`). Install: https://antigravity.google/docs/getting-started/
-AGY = Path(os.environ.get("MACBRIDGE_AGY", _cfg.get("agy_bin", "~/.local/bin/agy"))).expanduser()
-BUILD_ROOT = WORKSPACE / "projects"
-BUILD_ROOT.mkdir(parents=True, exist_ok=True)
-BUILD_TIMEOUT_MIN = 30
-# Never auto-approve everything. `auto` needs the CLI terminal sandbox; accept-edits is the default.
-AGY_MODE = os.environ.get("MACBRIDGE_AGY_MODE", "accept-edits")
-if AGY_MODE not in ("accept-edits", "plan", "auto"):
-    raise SystemExit("MACBRIDGE_AGY_MODE must be one of: accept-edits, plan, auto")
-SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
-BUILD_PREAMBLE = (
-    "Work only inside the current directory and create or edit files only here. "
-    "Do not push to any remote, publish anything, or use credentials. "
-    "When done, end with a short summary of what you built and how to run it.\n\nProject request:\n"
-)
-MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,59}$")
-OPEN_RE = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+){0,3}\.html?$")
-OPEN_BIN = "/usr/bin/open"
-_build_lock = threading.Lock()
+_default_gemini = shutil.which("gemini") or "/opt/homebrew/bin/gemini"
+GEMINI_BIN = Path(os.environ.get("MACBRIDGE_GEMINI", _cfg.get("gemini_bin") or _default_gemini)).expanduser()
+APPROVAL_MODE: str = str(os.environ.get("MACBRIDGE_APPROVAL_MODE", _cfg.get("approval_mode", "default"))).strip()
+if APPROVAL_MODE not in VALID_APPROVAL_MODES:
+    raise SystemExit(f"'approval_mode' must be one of: {', '.join(VALID_APPROVAL_MODES)}")
+REDACT_ENV_FILES: bool = bool(_cfg.get("redact_env_files", True))
+MAX_COMMENT_CHARS: int = int(_cfg.get("max_comment_chars", 6000))
 
-# Optional project paths from config.json: {"name": "~/Projects/name"}
 ALLOWED_PROJECTS: dict[str, str] = _cfg.get("allowed_projects") or {}
 if not isinstance(ALLOWED_PROJECTS, dict):
     raise SystemExit(f"'allowed_projects' in {CONFIG_PATH} must be an object mapping name -> path.")
 
-# Strict allowlist: logical action name -> exact argv array (shell=False)
+for _dir in (STATE_DIR, LOCK_DIR, TASKS_DIR):
+    _ensure_private_dir(_dir)
+
+# Strict allowlist for quick RUN: actions (non-task utilities)
 ALLOWED_ACTIONS: dict[str, list[str]] = {
-    # --- System & Mac Health ---
     "system_status": ["/usr/bin/pmset", "-g", "batt"],
     "thermal_state": ["/usr/bin/pmset", "-g", "therm"],
     "disk_free": ["/bin/df", "-h", "/"],
     "top_memory": ["/usr/bin/top", "-l", "1", "-o", "mem", "-n", "10", "-stats", "pid,command,mem,cpu"],
-
-    # --- Remote Power & Screen Control ---
     "stay_awake_1h": ["/usr/bin/caffeinate", "-dimsu", "-t", "3600"],
     "lock_screen": ["/usr/bin/pmset", "displaysleepnow"],
-
-    # --- Quick Context & Apps ---
     "read_clipboard": ["/usr/bin/pbpaste"],
     "open_workspace": ["/usr/bin/open", str(WORKSPACE)],
     "list_workspace": ["/bin/ls", "-la", str(WORKSPACE)],
-    "list_projects": ["/bin/ls", "-la", str(BUILD_ROOT)],
-    "agy_version": [str(AGY), "--version"],
-    "agy_models": [str(AGY), "models"],
+    "gemini_version": [str(GEMINI_BIN), "--version"],
 }
 
 for _proj_name, _proj_path in ALLOWED_PROJECTS.items():
@@ -90,207 +112,12 @@ for _proj_name, _proj_path in ALLOWED_PROJECTS.items():
     ALLOWED_ACTIONS[f"git_status_{_proj_name}"] = ["/usr/bin/git", "-C", str(_proj_dir), "status", "-sb"]
     ALLOWED_ACTIONS[f"git_pull_{_proj_name}"] = ["/usr/bin/git", "-C", str(_proj_dir), "pull", "--ff-only"]
 
-# Non-blocking background actions (don't wait 1h for caffeinate to finish)
 DETACHED_ACTIONS = {"stay_awake_1h"}
-
-# --- Terminal command requests (CMD: issues) ---
-# CMD runs command *profiles* approved in the LOCAL config file (~/.config/mac-bridge/config.json,
-# key "allowed_commands"). An issue can only pick a profile and supply validated arguments; it can
-# never supply the executable or an arbitrary shell line. Only the Mac's owner edits the config.
-CMD_NAME_RE = re.compile(r"^[a-z0-9_]{1,40}$")
-CMD_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
-CMD_TIMEOUT_DEFAULT = 120
-CMD_TIMEOUT_MAX = 900
-CMD_OUTPUT_TAIL = 3500
-# Executables must live in one of these directories (or resolve there via PATH).
-ALLOWED_BIN_DIRS = tuple(
-    d if d.endswith("/") else d + "/"
-    for d in (
-        "/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin",
-        str(Path.home() / ".local/bin"),
-    )
-)
-# Minimal, non-interactive environment for commands. git uses ~/.gitconfig and the gh
-# credential helper via HOME; prompts are disabled so a command can never hang waiting for input.
-CMD_ENV = {
-    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-    "HOME": str(Path.home()),
-    "LANG": "en_US.UTF-8",
-    "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
-    "GIT_TERMINAL_PROMPT": "0",
-    "GCM_INTERACTIVE": "never",
-    "NONINTERACTIVE": "1",
-    "CI": "1",
-    "npm_config_yes": "true",
-}
-_cmd_lock = threading.Lock()  # one terminal command at a time
-
-# Output redaction: command results are posted to the (private) queue repo, but a build
-# log can still leak a token. Mask common secret shapes before anything is posted.
-_SECRET_RES = [
-    re.compile(r"(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})"),
-    re.compile(r"(?i)\b(token|password|passwd|secret|api[_-]?key|authorization)([\"']?\s*[:=]\s*[\"']?)([^\s\"']{8,})"),
-]
-
-
-def redact(text: str) -> str:
-    text = _SECRET_RES[0].sub("***", text)
-    return _SECRET_RES[1].sub(lambda m: m.group(1) + m.group(2) + "***", text)
-
-
-def load_command_profiles(raw) -> dict:
-    """Validate 'allowed_commands' from config.json. Bad entries are skipped with a log line,
-    never fatal, so a typo in one profile can't take down the worker."""
-    profiles: dict[str, dict] = {}
-    if raw in (None, {}):
-        return profiles
-    if not isinstance(raw, dict):
-        print("config: 'allowed_commands' must be an object; ignoring it.", flush=True)
-        return profiles
-    for name, spec in raw.items():
-        name = str(name)
-        if not CMD_NAME_RE.match(name) or not isinstance(spec, dict):
-            print(f"config: skipping invalid command profile {name!r}.", flush=True)
-            continue
-        argv = spec.get("argv")
-        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
-            print(f"config: profile {name!r} needs a non-empty string list 'argv'; skipping.", flush=True)
-            continue
-        exe = argv[0]
-        if "/" in exe:
-            exe_path = Path(exe).expanduser()
-            resolved = str(exe_path)
-            if not resolved.startswith(ALLOWED_BIN_DIRS) or not exe_path.is_file():
-                print(f"config: profile {name!r} executable must be an existing file under "
-                      f"{ALLOWED_BIN_DIRS}; skipping.", flush=True)
-                continue
-        else:
-            resolved = shutil.which(exe) or ""
-            if not resolved or not resolved.startswith(ALLOWED_BIN_DIRS):
-                print(f"config: profile {name!r} executable {exe!r} not found under "
-                      f"{ALLOWED_BIN_DIRS}; skipping.", flush=True)
-                continue
-        args_spec = spec.get("args") or {}
-        if not isinstance(args_spec, dict):
-            print(f"config: profile {name!r} 'args' must be an object; skipping.", flush=True)
-            continue
-        arg_re = None
-        if "regex" in args_spec:
-            try:
-                arg_re = re.compile(args_spec["regex"])
-            except (re.error, TypeError):
-                print(f"config: profile {name!r} has an invalid args regex; skipping.", flush=True)
-                continue
-        try:
-            max_args = int(args_spec.get("max", 4 if arg_re is not None else 0))
-            timeout = min(max(int(spec.get("timeout", CMD_TIMEOUT_DEFAULT)), 1), CMD_TIMEOUT_MAX)
-        except (TypeError, ValueError):
-            print(f"config: profile {name!r} has invalid timeout/args.max; skipping.", flush=True)
-            continue
-        profiles[name] = {
-            "argv": [resolved] + argv[1:],
-            "cwd": str(spec.get("cwd", "builds")),
-            "project_arg": bool(spec.get("project_arg", False)),
-            "join_args": bool(spec.get("join_args", False)),
-            "arg_re": arg_re,
-            "max_args": max_args,
-            "timeout": timeout,
-        }
-    return profiles
-
-
-CMD_PROFILES = load_command_profiles(_cfg.get("allowed_commands"))
-
-
-def resolve_cmd_cwd(profile: dict, args: list[str]) -> tuple[Path, list[str]]:
-    """Resolve the working directory for a command. Always confined to WORKSPACE (builds),
-    a configured allowed_projects path, or one validated subfolder below them."""
-    kind = profile["cwd"]
-    if kind == "workspace":
-        root = WORKSPACE
-    elif kind in ("builds", "projects"):
-        root = BUILD_ROOT
-    elif kind.startswith("project:"):
-        key = kind.split(":", 1)[1]
-        if key not in ALLOWED_PROJECTS:
-            raise ValueError(f"profile cwd references unknown allowed_projects entry `{key}`.")
-        root = Path(str(ALLOWED_PROJECTS[key])).expanduser().resolve()
-    else:
-        raise ValueError("profile cwd must be `workspace`, `builds` or `project:<name>`.")
-    if not profile["project_arg"]:
-        return root, args
-    if not args:
-        raise ValueError("this command needs a project folder name as its first argument.")
-    slug, rest = args[0], args[1:]
-    if not CMD_PROJECT_RE.match(slug):
-        raise ValueError("project folder must be letters, digits, `.`, `_`, `-` (no `/` or `..`).")
-    target = (root / slug).resolve()
-    if target != root and root not in target.parents:
-        raise ValueError("project path escapes its allowed root.")
-    if not target.is_dir():
-        raise ValueError(f"folder `{slug}` not found under `{root}`.")
-    return target, rest
-
-
-def run_command_profile(name: str, args: list[str]) -> str:
-    profile = CMD_PROFILES[name]
-    try:
-        cwd, args = resolve_cmd_cwd(profile, args)
-    except ValueError as err:
-        return f"Rejected: {err}"
-    if profile["join_args"] and args:
-        args = [" ".join(args)]
-    if len(args) > profile["max_args"]:
-        return f"Rejected: `{name}` takes at most {profile['max_args']} argument(s)."
-    if profile["arg_re"] is not None:
-        for arg in args:
-            if not profile["arg_re"].fullmatch(arg):
-                return f"Rejected: argument {arg!r} is not allowed for `{name}`."
-    elif args:
-        return f"Rejected: `{name}` takes no extra arguments."
-    argv = profile["argv"] + args
-    shown = redact(" ".join(argv))
-    if not _cmd_lock.acquire(blocking=False):
-        return "Busy: another terminal command is still running. Try again after it finishes."
-    try:
-        started = time.monotonic()
-        # start_new_session puts the command in its own process group so a timeout
-        # kills children it spawned (npm scripts, test runners), not just the top process.
-        proc = subprocess.Popen(
-            argv, cwd=cwd, shell=False, env=CMD_ENV, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            start_new_session=True,
-        )
-        timed_out = False
-        try:
-            out, err = proc.communicate(timeout=profile["timeout"])
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                proc.kill()
-            out, err = proc.communicate()
-        elapsed = int(time.monotonic() - started)
-        if timed_out:
-            return f"`{shown}` hit the {profile['timeout']}s limit; the process and its children were killed."
-        out = (out or "").strip()
-        err = (err or "").strip()
-        combined = (out + ("\n" if out and err else "") + err).strip()
-        tail = redact(combined[-CMD_OUTPUT_TAIL:])
-        cut = "\n(output truncated, last part shown)" if len(combined) > CMD_OUTPUT_TAIL else ""
-        return (
-            f"`{shown}` in `{cwd}` exited **{proc.returncode}** in {elapsed}s.\n"
-            f"```\n{tail or '(no output)'}\n```{cut}"
-        )
-    except Exception as err:
-        return f"Failed to run `{name}`: {err}"
-    finally:
-        _cmd_lock.release()
-
 
 _lock = threading.Lock()
 _in_flight: set[str] = set()
+_labels_ensured = False
+_labels_lock = threading.Lock()
 
 
 def run_cmd(args: list[str], timeout: int = 25) -> str:
@@ -306,6 +133,38 @@ def run_cmd(args: list[str], timeout: int = 25) -> str:
     return res.stdout.strip()
 
 
+def gh_comment(number: str, body: str) -> None:
+    res = subprocess.run(
+        ["gh", "issue", "comment", number, "--repo", REPO, "--body-file", "-"],
+        input=redact_text(body)[:MAX_COMMENT_CHARS],
+        shell=False,
+        capture_output=True,
+        text=True,
+        timeout=25,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or "gh issue comment failed")
+
+
+def ensure_bridge_labels() -> None:
+    global _labels_ensured
+    with _labels_lock:
+        if _labels_ensured:
+            return
+        for name, (color, desc) in BRIDGE_LABELS.items():
+            try:
+                run_cmd([
+                    "gh", "label", "create", name,
+                    "--repo", REPO,
+                    "--color", color,
+                    "--description", desc,
+                    "--force",
+                ], timeout=15)
+            except Exception as err:
+                print(f"Warning: could not ensure label {name}: {err}", flush=True)
+        _labels_ensured = True
+
+
 def safe_workspace_file(filename: str) -> Path:
     if not filename or "/" in filename or "\\" in filename or filename.startswith("."):
         raise ValueError("Flat filenames only (e.g. `notes.md`).")
@@ -315,29 +174,28 @@ def safe_workspace_file(filename: str) -> Path:
     return target
 
 
-def execute_issue(title: str, body: str) -> str:
+def execute_utility_issue(title: str, body: str) -> str | None:
+    """Handle synchronous utility prefixes (RUN:, NOTE:, READ:, retired CMD:).
+    Returns reply string if handled, or None if the issue is an interactive task."""
     title = title.strip()
 
     if title.startswith("RUN:"):
         action = title.removeprefix("RUN:").strip()
         if action not in ALLOWED_ACTIONS:
             return f"Rejected action `{action}`.\nAllowed: `{', '.join(ALLOWED_ACTIONS.keys())}`"
-
         cmd = ALLOWED_ACTIONS[action]
         if action in DETACHED_ACTIONS:
             subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return f"Started background action `{action}`."
-
-        output = run_cmd(cmd, timeout=20)
+        output = redact_text(run_cmd(cmd, timeout=20))
         return f"```\n{output[:3500] or '(no output)'}\n```"
 
     if title.startswith("CMD:"):
-        parts = title.removeprefix("CMD:").strip().split()
-        name = parts[0] if parts else ""
-        if name not in CMD_PROFILES:
-            allowed = "`, `".join(CMD_PROFILES) or "(none configured in ~/.config/mac-bridge/config.json)"
-            return f"Rejected command `{name}`.\nAllowed: `{allowed}`"
-        return run_command_profile(name, parts[1:])
+        return (
+            "Rejected: `CMD:` (`allowed_commands`) has been retired. "
+            "Open a task issue targeting a configured `allowed_projects` entry "
+            "(e.g. `TASK: <project> <request>`) to run interactively in Gemini CLI."
+        )
 
     if title.startswith("NOTE:"):
         filename = title.removeprefix("NOTE:").strip()
@@ -356,211 +214,387 @@ def execute_issue(title: str, body: str) -> str:
             return f"Rejected: {err}"
         if not target.is_file():
             return f"File `{filename}` not found in `~/agent-workspace`."
-        content = target.read_text(encoding="utf-8", errors="replace")[:3500]
+        content = redact_text(target.read_text(encoding="utf-8", errors="replace"))[:3500]
         return f"```\n{content or '(empty file)'}\n```"
 
-    return "Ignored: title must start with `RUN:`, `CMD:`, `NOTE:`, `READ:`, or `BUILD:`."
+    return None
 
 
-def gh_comment(number: str, body: str) -> None:
-    run_cmd(["gh", "issue", "comment", number, "--repo", REPO, "--body", body])
+def _sanitize_prompt(text: str) -> str:
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
+    return cleaned.strip()
 
 
-def parse_build_body(body: str) -> tuple[str, str, str]:
-    """Optional leading directive lines: `MODEL: <slug>` and `OPEN: <relative .html file>`.
-    Returns (model, open_rel, request). Raises ValueError with a user-facing reason."""
-    model, open_rel = "", ""
-    lines = body.strip().splitlines()
+def parse_task_issue(title: str, body: str) -> tuple[str, Path, str]:
+    """Resolve (project_key, project_dir, sanitized_prompt) from issue title/body.
+
+    Raises ValueError with a user-facing explanation if invalid.
+    """
+    if not ALLOWED_PROJECTS:
+        raise ValueError("No `allowed_projects` configured in `~/.config/mac-bridge/config.json`.")
+
+    body_project = ""
+    lines = (body or "").splitlines()
     while lines:
-        line = lines[0].strip()
-        if line.startswith("MODEL:"):
-            model = line.removeprefix("MODEL:").strip()
-            if not MODEL_RE.match(model):
-                raise ValueError("MODEL must look like `gemini-4-hydrogen-low` (lowercase letters, digits, dots, dashes).")
-        elif line.startswith("OPEN:"):
-            open_rel = line.removeprefix("OPEN:").strip()
-            if not OPEN_RE.match(open_rel) or ".." in open_rel.split("/"):
-                raise ValueError("OPEN must be a relative .html/.htm path inside the project (letters, digits, . _ - and /).")
-        elif not line:
-            pass
+        stripped = lines[0].strip()
+        if stripped.upper().startswith("PROJECT:"):
+            body_project = stripped.split(":", 1)[1].strip()
+            lines.pop(0)
+        elif not stripped:
+            lines.pop(0)
         else:
             break
-        lines.pop(0)
-    request = "\n".join(lines).strip()
-    if not request:
-        raise ValueError("BUILD needs the project request in the issue body.")
-    return model, open_rel, request
+    body_prompt = "\n".join(lines).strip()
 
+    title_clean = title.strip()
+    title_project = ""
+    title_task = title_clean
 
-def open_project_page(project: Path, rel: str) -> str:
-    """Open ONE generated local HTML file in the default browser. No server, no shell."""
-    root = project.resolve()
-    target = (root / rel)
-    # Refuse any symlink along the path, then confirm the real path stays inside the project.
-    cur = root
-    for part in Path(rel).parts:
-        cur = cur / part
-        if cur.is_symlink():
-            return f"Not opened: `{rel}` passes through a symlink."
-    real = target.resolve()
-    if root not in real.parents:
-        return f"Not opened: `{rel}` is outside the project folder."
-    if not real.is_file() or real.suffix.lower() not in (".html", ".htm"):
-        return f"Not opened: `{rel}` was not created as an HTML file."
-    run_cmd([OPEN_BIN, str(real)], timeout=15)
-    return f"Opened `{real}` in the default browser (local file, no server)."
-
-
-def notify_local(title: str, message: str) -> None:
-    """Best-effort macOS notification so the owner sees a result on the Mac itself
-    without anyone polling GitHub. Local only: no network, no credentials."""
-    try:
-        subprocess.run(
-            ["/usr/bin/osascript", "-e",
-             f"display notification {json.dumps(message[:200])} with title {json.dumps(title)}"],
-            timeout=10, capture_output=True,
-        )
-    except Exception as err:
-        print(f"Local notification failed: {err}", flush=True)
-
-
-def run_build(number: str, slug: str, request: str, model: str = "", open_rel: str = "") -> None:
-    """Runs in its own thread. The issue is already closed (claimed) before this starts."""
-    status = "UNKNOWN"
-    try:
-        project = BUILD_ROOT / slug
-        project.mkdir(parents=True, exist_ok=True)
-        cmd = [
-            str(AGY), "-p", BUILD_PREAMBLE + request,
-            "--mode", AGY_MODE,
-            "--sandbox",
-            "--disable-slash-commands",
-            "--output-format", "json",
-            "--print-timeout", f"{BUILD_TIMEOUT_MIN}m",
-        ]
-        if model:
-            # Unknown models make agy exit non-zero (documented), so no silent fallback.
-            cmd += ["--model", model]
-        print(f"[#{number}] BUILD {slug} starting (mode={AGY_MODE})", flush=True)
-        res = subprocess.run(
-            cmd, cwd=project, shell=False, stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, timeout=BUILD_TIMEOUT_MIN * 60 + 60,
-        )
-        status, text = "UNKNOWN", res.stdout.strip()
-        try:
-            env = json.loads(res.stdout)
-            status = env.get("status", "UNKNOWN")
-            text = (env.get("response") or env.get("error") or "").strip()
-        except ValueError:
-            pass
-        notes = res.stderr.strip()[-800:]
-        reply = (
-            f"BUILD RESULT `{slug}`: status {status}, exit {res.returncode}, in `~/agent-workspace/projects/{slug}`.\n"
-            f"```\n{(text or '(no response)')[-2500:]}\n```"
-        )
-        reply += f"\nModel: `{model or 'agy default'}`."
-        if open_rel:
-            if status == "SUCCESS" and res.returncode == 0:
-                try:
-                    reply += "\n" + open_project_page(project, open_rel)
-                except Exception as err:
-                    reply += f"\nNot opened: {err}"
+    upper_title = title_clean.upper()
+    for prefix in ("TASK:", "GEMINI:", "BUILD:"):
+        if upper_title.startswith(prefix):
+            rest = title_clean[len(prefix):].strip()
+            if not body_project and rest:
+                parts = rest.split(None, 1)
+                candidate = parts[0].strip("[]():")
+                if candidate in ALLOWED_PROJECTS:
+                    title_project = candidate
+                    title_task = parts[1].strip(" -:\t") if len(parts) > 1 else ""
+                else:
+                    title_task = rest
             else:
-                reply += "\nNot opened: build did not finish with SUCCESS."
-        if notes:
-            # Headless mode soft-denies actions needing approval (exit 0) and says so on stderr.
-            reply += f"\nCLI notices (stderr):\n```\n{notes}\n```"
-    except Exception as err:
-        reply = f"BUILD RESULT `{slug}` failed: {err}"
-    try:
-        gh_comment(number, reply)
-        print(f"[#{number}] BUILD reported.", flush=True)
-        notify_local(
-            f"Mac bridge: build {slug} finished",
-            f"Status {status} - BUILD RESULT posted on issue #{number}.",
+                title_task = rest
+            break
+    else:
+        if ":" in title_clean and not body_project:
+            prefix_part, remainder = title_clean.split(":", 1)
+            candidate = prefix_part.strip()
+            if candidate in ALLOWED_PROJECTS:
+                title_project = candidate
+                title_task = remainder.strip()
+
+    project_key = body_project or title_project
+    if not project_key:
+        allowed_keys = "`, `".join(ALLOWED_PROJECTS.keys())
+        raise ValueError(
+            "Could not resolve target project from issue. "
+            f"Use `TASK: <project> <summary>`, `<project>: <summary>`, or `PROJECT: <project>` in the body. "
+            f"Configured `allowed_projects`: `{allowed_keys}`."
         )
-    except Exception as err:
-        print(f"[#{number}] BUILD finished but comment failed: {err}", flush=True)
-    finally:
-        _build_lock.release()
-        # Start any BUILD issue that arrived while the lock was busy, now instead of in <=5 min.
-        threading.Thread(target=catch_up_sweep, args=("build-done",), daemon=True).start()
+
+    if project_key not in ALLOWED_PROJECTS:
+        allowed_keys = "`, `".join(ALLOWED_PROJECTS.keys())
+        raise ValueError(f"Unknown project `{project_key}`. Configured `allowed_projects`: `{allowed_keys}`.")
+
+    project_dir = Path(str(ALLOWED_PROJECTS[project_key])).expanduser().resolve()
+    if not project_dir.is_dir():
+        raise ValueError(f"Configured directory for `{project_key}` does not exist: `{project_dir}`.")
+
+    combined = "\n\n".join(part for part in (title_task, body_prompt) if part).strip()
+    prompt = _sanitize_prompt(combined)
+    if not prompt:
+        raise ValueError("Task prompt is empty. Provide a task description in the issue title or body.")
+    if len(prompt) > MAX_PROMPT_CHARS:
+        raise ValueError(f"Task prompt exceeds {MAX_PROMPT_CHARS} characters.")
+
+    return project_key, project_dir, prompt
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_lock_info(lock_path: Path) -> tuple[int | None, float]:
+    try:
+        mtime = lock_path.stat().st_mtime
+        raw = lock_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None, 0.0
+    if not raw:
+        return None, mtime
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict) and "pid" in data:
+            return int(data["pid"]), float(data.get("timestamp", mtime))
+    except (ValueError, TypeError):
+        pass
+    first_line = raw.splitlines()[0].strip()
+    try:
+        return int(first_line), mtime
+    except ValueError:
+        return None, mtime
+
+
+def acquire_issue_lock(number: str) -> Path | None:
+    """Atomically acquire ~/.local/state/mac-bridge/locks/issue-<num>.lock via O_CREAT | O_EXCL.
+
+    Returns the lock Path on success, or None if a live lock already exists.
+    """
+    _ensure_private_dir(LOCK_DIR)
+    lock_path = LOCK_DIR / f"issue-{number}.lock"
+
+    for attempt in range(2):
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            pid, ts = _read_lock_info(lock_path)
+            if pid is not None and _is_pid_alive(pid):
+                return None
+            # Handle brief mid-write window right after O_CREAT
+            if pid is None and (time.time() - ts) < 2.0:
+                return None
+            # Stale lock from dead PID -> clean up and retry once
+            if attempt == 0:
+                try:
+                    lock_path.unlink(missing_ok=True)
+                except OSError:
+                    return None
+                continue
+            return None
+
+        try:
+            payload = json.dumps({
+                "pid": os.getpid(),
+                "issue_number": number,
+                "timestamp": time.time(),
+            }) + "\n"
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            return lock_path
+        except Exception:
+            lock_path.unlink(missing_ok=True)
+            raise
+    return None
+
+
+def stage_task(
+    number: str,
+    project_key: str,
+    project_dir: Path,
+    prompt: str,
+    lock_path: Path,
+) -> tuple[Path, Path]:
+    """Stage prompt.txt (0600), meta.json (0600), and launch.sh (0700) under tasks/<num>/."""
+    task_dir = TASKS_DIR / number
+    _ensure_private_dir(task_dir)
+
+    # Clear leftover per-run state files if an issue is explicitly re-run after clearing labels
+    for stale in ("progress.log", "status.json", "status_comment_id", "hook_errors.log"):
+        (task_dir / stale).unlink(missing_ok=True)
+
+    prompt_path = task_dir / "prompt.txt"
+    _write_private_file(prompt_path, prompt + "\n", mode=0o600)
+
+    now_epoch = time.time()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    meta = {
+        "issue_number": number,
+        "repo": REPO,
+        "project_key": project_key,
+        "project_dir": str(project_dir),
+        "started_at": now_iso,
+        "started_at_epoch": now_epoch,
+        "approval_mode": APPROVAL_MODE,
+        "redact_env_files": REDACT_ENV_FILES,
+        "max_comment_chars": MAX_COMMENT_CHARS,
+        "lock_file": str(lock_path),
+    }
+    meta_path = task_dir / "meta.json"
+    _write_private_file(meta_path, json.dumps(meta, indent=2) + "\n", mode=0o600)
+
+    q_task_dir = shlex.quote(str(task_dir))
+    q_proj_dir = shlex.quote(str(project_dir))
+    q_gemini = shlex.quote(str(GEMINI_BIN))
+    q_mode = shlex.quote(APPROVAL_MODE)
+    q_lock = shlex.quote(str(lock_path))
+    q_python = shlex.quote(sys.executable)
+    q_reporter = shlex.quote(str(REPORTER_SCRIPT))
+    q_issue = shlex.quote(number)
+    q_proj_key = shlex.quote(project_key)
+
+    launch_script = f"""#!/usr/bin/env bash
+set -u
+
+ISSUE_NUM={q_issue}
+PROJECT_KEY={q_proj_key}
+TASK_DIR={q_task_dir}
+PROJECT_DIR={q_proj_dir}
+GEMINI_BIN={q_gemini}
+APPROVAL_MODE={q_mode}
+LOCK_FILE={q_lock}
+PYTHON_BIN={q_python}
+REPORTER_BIN={q_reporter}
+
+export MAC_BRIDGE_TASK_DIR="$TASK_DIR"
+
+# Update lock file atomically to track this interactive shell PID
+"$PYTHON_BIN" -c 'import json, os, sys, time; p = sys.argv[1]; tmp = p + ".tmp"; fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600); f = os.fdopen(fd, "w"); f.write(json.dumps({{"pid": int(sys.argv[2]), "issue_number": sys.argv[3], "timestamp": time.time()}}) + "\\n"); f.close(); os.replace(tmp, p)' "$LOCK_FILE" "$$" "$ISSUE_NUM" || true
+
+cleanup_and_report() {{
+  local exit_code=$?
+  trap - EXIT HUP TERM
+  "$PYTHON_BIN" "$REPORTER_BIN" "$TASK_DIR" "$exit_code" || true
+  rm -f "$LOCK_FILE"
+}}
+trap 'exit 129' HUP
+trap 'exit 143' TERM
+trap cleanup_and_report EXIT
+
+cd "$PROJECT_DIR" || exit 1
+echo "=== Mac Bridge Task #$ISSUE_NUM (project: $PROJECT_KEY) ==="
+echo "Directory: $PROJECT_DIR"
+echo "Approval mode: $APPROVAL_MODE"
+echo ""
+
+"$GEMINI_BIN" --approval-mode "$APPROVAL_MODE" -i "$(< "$TASK_DIR/prompt.txt")"
+"""
+    launch_path = task_dir / "launch.sh"
+    _write_private_file(launch_path, launch_script, mode=0o700)
+    return task_dir, launch_path
+
+
+def launch_in_terminal(launch_path: Path) -> None:
+    """Open launch.sh in a foreground Terminal.app window via osascript."""
+    applescript = (
+        "on run argv\n"
+        "  set launchPath to item 1 of argv\n"
+        '  tell application "Terminal"\n'
+        "    activate\n"
+        '    do script "exec bash " & quoted form of launchPath\n'
+        "  end tell\n"
+        "end run\n"
+    )
+    res = subprocess.run(
+        ["/usr/bin/osascript", "-", str(launch_path)],
+        input=applescript,
+        shell=False,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or f"osascript exited with {res.returncode}")
 
 
 def process_issue(number: str, source: str) -> None:
+    if not re.fullmatch(r"\d+", number):
+        return
+
     with _lock:
         if number in _in_flight:
+            print(f"[#{number}] ({source}) Duplicate delivery ignored; already in flight.", flush=True)
             return
         _in_flight.add(number)
 
-    build_started = False
-    build_slot = False
+    lock_path: Path | None = None
+    launched = False
+    label_applied = False
     try:
-        # Never trust webhook payload fields: re-read the issue from GitHub.
+        # Never trust webhook payload fields: re-read authoritative state from GitHub.
         issue = json.loads(run_cmd([
             "gh", "issue", "view", number, "--repo", REPO,
-            "--json", "state,title,body,author",
+            "--json", "state,title,body,author,labels",
         ]))
         if issue.get("state") != "OPEN":
             return
+
         author = (issue.get("author") or {}).get("login", "")
         title = issue.get("title", "")
         body = issue.get("body") or ""
+        label_names = {
+            lbl.get("name", "")
+            for lbl in (issue.get("labels") or [])
+            if isinstance(lbl, dict)
+        }
 
-        reply = None
-        slug = ""
-        model = open_rel = request = ""
         if author.lower() != ALLOWED_AUTHOR.lower():
-            reply = f"Rejected: unauthorized author `{author}`."
-        elif title.startswith("BUILD:"):
-            slug = title.removeprefix("BUILD:").strip()
-            try:
-                model, open_rel, request = parse_build_body(body) if SLUG_RE.match(slug) else ("", "", "")
-            except ValueError as err:
-                model, open_rel, request = "", "", ""
-                reply = f"Rejected: {err}"
-            if reply is not None:
-                pass
-            elif not SLUG_RE.match(slug):
-                reply = "Rejected: title must be `BUILD: <slug>` with a lowercase slug (a-z, 0-9, dashes, max 40)."
-            elif len(body) > 20000:
-                reply = "Rejected: request body over 20000 characters."
-            elif not AGY.is_file():
-                reply = f"Rejected: Antigravity CLI not found at `{AGY}`. Set MACBRIDGE_AGY."
-            elif not _build_lock.acquire(blocking=False):
-                print(f"[#{number}] BUILD busy, leaving open for the next sweep.", flush=True)
-                return
-            else:
-                build_slot = True
-
-        if slug and reply is None:
-            # BUILD only: claim first (close with "Accepted") BEFORE running, so a failed
-            # comment/close can never replay a long build. If this fails, nothing runs.
-            run_cmd(["gh", "issue", "close", number, "--repo", REPO,
-                     "--comment", "Accepted. Result follows in a new comment starting with `BUILD RESULT`."])
-            print(f"[#{number}] ({source}) -> {title}", flush=True)
-            threading.Thread(target=run_build, args=(number, slug, request, model, open_rel), daemon=True).start()
-            build_started = True
+            gh_comment(number, f"Rejected: unauthorized author `{author}`.")
+            run_cmd(["gh", "issue", "close", number, "--repo", REPO])
             return
 
-        if slug and reply is not None:
-            # Rejected BUILD: nothing runs, so close with the reason in one step.
-            run_cmd(["gh", "issue", "close", number, "--repo", REPO, "--comment", reply])
+        utility_reply = execute_utility_issue(title, body)
+        if utility_reply is not None:
+            print(f"[#{number}] ({source}) -> {title}", flush=True)
+            gh_comment(number, utility_reply)
+            run_cmd(["gh", "issue", "close", number, "--repo", REPO])
+            print(f"[#{number}] Utility done & closed.", flush=True)
             return
 
-        # RUN:/CMD:/NOTE:/READ:/ignored: original order, comment THEN close, so callers
-        # waiting for the issue to close always find the result already posted.
-        if reply is None:
-            print(f"[#{number}] ({source}) -> {title}", flush=True)
-            reply = execute_issue(title, body)
-        gh_comment(number, reply)
-        run_cmd(["gh", "issue", "close", number, "--repo", REPO])
-        print(f"[#{number}] Done & closed.", flush=True)
+        # Idempotency gate: skip issues already running, completed, or failed
+        blocking_labels = label_names & TERMINAL_LABELS
+        if blocking_labels:
+            print(f"[#{number}] ({source}) Skipping: already has label(s) {sorted(blocking_labels)}.", flush=True)
+            return
+
+        # Validate project + prompt + gemini binary before acquiring lock / mutating labels
+        try:
+            project_key, project_dir, prompt = parse_task_issue(title, body)
+            if not GEMINI_BIN.is_file() or not os.access(GEMINI_BIN, os.X_OK):
+                raise ValueError(f"Gemini CLI not found or not executable at `{GEMINI_BIN}`.")
+        except ValueError as err:
+            ensure_bridge_labels()
+            gh_comment(number, f"Rejected: {err}")
+            run_cmd(["gh", "issue", "edit", number, "--repo", REPO, "--add-label", "bridge:failed"])
+            run_cmd(["gh", "issue", "close", number, "--repo", REPO])
+            return
+
+        # Atomic lock acquisition
+        lock_path = acquire_issue_lock(number)
+        if lock_path is None:
+            print(f"[#{number}] ({source}) Duplicate delivery ignored; live lock exists.", flush=True)
+            return
+
+        # Immediately apply bridge:running (and remove bridge:queued if present)
+        ensure_bridge_labels()
+        edit_cmd = ["gh", "issue", "edit", number, "--repo", REPO, "--add-label", "bridge:running"]
+        if "bridge:queued" in label_names:
+            edit_cmd += ["--remove-label", "bridge:queued"]
+        run_cmd(edit_cmd, timeout=25)
+        label_applied = True
+
+        # Stage prompt, metadata, and self-contained launch script
+        task_dir, launch_path = stage_task(number, project_key, project_dir, prompt, lock_path)
+
+        print(f"[#{number}] ({source}) Launching interactive Gemini CLI for `{project_key}` in Terminal.app", flush=True)
+        launch_in_terminal(launch_path)
+        launched = True
+
+        gh_comment(
+            number,
+            f"Interactive Gemini CLI session opened on Mac in `Terminal.app` for project `{project_key}` "
+            f"(`{project_dir}`, approval mode: `{APPROVAL_MODE}`).\n"
+            f"Staged task directory: `{task_dir}`",
+        )
+        print(f"[#{number}] Terminal launched & acknowledged.", flush=True)
     except Exception as err:
         print(f"[#{number}] Error: {err}", flush=True)
+        if not launched:
+            if label_applied:
+                try:
+                    run_cmd([
+                        "gh", "issue", "edit", number, "--repo", REPO,
+                        "--remove-label", "bridge:running", "--add-label", "bridge:failed",
+                    ])
+                except Exception:
+                    pass
+                try:
+                    gh_comment(number, f"Failed to launch interactive Gemini CLI session: `{err}`")
+                except Exception:
+                    pass
+            if lock_path is not None:
+                lock_path.unlink(missing_ok=True)
     finally:
-        if build_slot and not build_started:
-            _build_lock.release()
         with _lock:
             _in_flight.discard(number)
 
@@ -593,14 +627,12 @@ def wake_and_safety_monitor() -> None:
         now_wall = time.time()
         now_mono = time.monotonic()
 
-        # If wall clock jumped >15s more than monotonic clock, Mac just woke from sleep
         drift = (now_wall - last_wall) - (now_mono - last_mono)
         if drift > 15:
-            time.sleep(3)  # Give Wi-Fi 3 seconds to reconnect after lid open
+            time.sleep(3)
             catch_up_sweep("wake")
             last_safety_sweep = now_mono
         elif (now_mono - last_safety_sweep) >= 300:
-            # 5-minute low-overhead fallback if webhook stream silently stalled
             catch_up_sweep("5m-fallback")
             last_safety_sweep = now_mono
 
@@ -624,7 +656,12 @@ class WebhookHandler(BaseHTTPRequestHandler):
 
         if self.headers.get("X-GitHub-Event") != "issues":
             return
-        if payload.get("action") not in ("opened", "reopened"):
+        action = payload.get("action")
+        if action == "labeled":
+            label_name = (payload.get("label") or {}).get("name")
+            if label_name != "bridge:queued":
+                return
+        elif action not in ("opened", "reopened"):
             return
 
         issue = payload.get("issue", {})
