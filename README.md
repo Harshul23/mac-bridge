@@ -1,6 +1,14 @@
-To run an approved command on my Mac, open a new GitHub Issue in harshul23/mac-bridge-queue with the title RUN: <action_name> (leave the body empty).
+To run an approved command on your Mac, open a new GitHub Issue in `<your-user>/mac-bridge-queue` with the title `RUN: <action_name>` (leave the body empty).
 
-Currently approved <action_name> values are: system_status, disk_free, list_workspace, git_status_octo.
+Currently approved `<action_name>` values include: `system_status`, `thermal_state`, `disk_free`, `top_memory`, `stay_awake_1h`, `lock_screen`, `read_clipboard`, `open_workspace`, `list_workspace`, `list_projects`, `agy_version`, `agy_models`, plus `git_status_<name>` / `git_pull_<name>` for entries in `allowed_projects`.
+
+## Install & Upgrade
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Harshul23/mac-bridge/main/install.sh | bash
+```
+
+Personal settings live in `~/.config/mac-bridge/config.json` (`repo`, `allowed_author`, `agy_bin`, `workspace`, `allowed_projects`) and are never overwritten by upgrades. Run `mac upgrade` (or `mac u`) to pull the latest engine and reload services.
 
 To save a markdown note to my Mac's ~/agent-workspace folder, open an Issue titled NOTE: <filename.md> with the file text as the issue body.
 

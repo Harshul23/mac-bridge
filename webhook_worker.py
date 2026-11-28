@@ -7,16 +7,36 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-REPO = "Harshul23/mac-bridge-queue"
-ALLOWED_AUTHOR = "Harshul23"
-PORT = 8765
+CONFIG_PATH = Path.home() / ".config/mac-bridge/config.json"
 
-WORKSPACE = Path.home().joinpath("agent-workspace").resolve()
+
+def load_config() -> dict:
+    if not CONFIG_PATH.is_file():
+        raise SystemExit(
+            f"Missing config at {CONFIG_PATH}. Run install.sh or create it with "
+            "'repo' and 'allowed_author'."
+        )
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except ValueError as err:
+        raise SystemExit(f"Invalid JSON in {CONFIG_PATH}: {err}") from err
+    for key in ("repo", "allowed_author"):
+        if not isinstance(data.get(key), str) or not data[key].strip():
+            raise SystemExit(f"Missing required string '{key}' in {CONFIG_PATH}.")
+    return data
+
+
+_cfg = load_config()
+REPO: str = _cfg["repo"].strip()
+ALLOWED_AUTHOR: str = _cfg["allowed_author"].strip()
+PORT: int = int(os.environ.get("MACBRIDGE_PORT", _cfg.get("port", 8765)))
+
+WORKSPACE = Path(os.environ.get("MACBRIDGE_WORKSPACE", _cfg.get("workspace", "~/agent-workspace"))).expanduser().resolve()
 WORKSPACE.mkdir(parents=True, exist_ok=True)
 
 # --- Antigravity build requests (BUILD: issues) ---
 # Headless Antigravity CLI (`agy -p`). Install: https://antigravity.google/docs/getting-started/
-AGY = Path(os.environ.get("MACBRIDGE_AGY", str(Path.home() / ".local/bin/agy")))
+AGY = Path(os.environ.get("MACBRIDGE_AGY", _cfg.get("agy_bin", "~/.local/bin/agy"))).expanduser()
 BUILD_ROOT = WORKSPACE / "projects"
 BUILD_ROOT.mkdir(parents=True, exist_ok=True)
 BUILD_TIMEOUT_MIN = 30
@@ -35,13 +55,14 @@ OPEN_RE = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+){0,3}\.html?$")
 OPEN_BIN = "/usr/bin/open"
 _build_lock = threading.Lock()
 
-# Update project paths below if yours live outside ~/Projects
-OCTO_DIR = Path.home() / "Projects/Octo-CLI"
-LOWKEY_DIR = Path.home() / "Projects/lowkey"
+# Optional project paths from config.json: {"name": "~/Projects/name"}
+ALLOWED_PROJECTS: dict[str, str] = _cfg.get("allowed_projects") or {}
+if not isinstance(ALLOWED_PROJECTS, dict):
+    raise SystemExit(f"'allowed_projects' in {CONFIG_PATH} must be an object mapping name -> path.")
 
 # Strict allowlist: logical action name -> exact argv array (shell=False)
 ALLOWED_ACTIONS: dict[str, list[str]] = {
-    # --- System & M4 Health ---
+    # --- System & Mac Health ---
     "system_status": ["/usr/bin/pmset", "-g", "batt"],
     "thermal_state": ["/usr/bin/pmset", "-g", "therm"],
     "disk_free": ["/bin/df", "-h", "/"],
@@ -58,13 +79,14 @@ ALLOWED_ACTIONS: dict[str, list[str]] = {
     "list_projects": ["/bin/ls", "-la", str(BUILD_ROOT)],
     "agy_version": [str(AGY), "--version"],
     "agy_models": [str(AGY), "models"],
-
-    # --- Dev Repos (Octo-CLI & Lowkey) ---
-    "git_status_octo": ["/usr/bin/git", "-C", str(OCTO_DIR), "status", "-sb"],
-    "git_pull_octo": ["/usr/bin/git", "-C", str(OCTO_DIR), "pull", "--ff-only"],
-    "git_status_lowkey": ["/usr/bin/git", "-C", str(LOWKEY_DIR), "status", "-sb"],
-    "git_pull_lowkey": ["/usr/bin/git", "-C", str(LOWKEY_DIR), "pull", "--ff-only"],
 }
+
+for _proj_name, _proj_path in ALLOWED_PROJECTS.items():
+    if not re.match(r"^[a-zA-Z0-9_-]+$", str(_proj_name)):
+        continue
+    _proj_dir = Path(str(_proj_path)).expanduser()
+    ALLOWED_ACTIONS[f"git_status_{_proj_name}"] = ["/usr/bin/git", "-C", str(_proj_dir), "status", "-sb"]
+    ALLOWED_ACTIONS[f"git_pull_{_proj_name}"] = ["/usr/bin/git", "-C", str(_proj_dir), "pull", "--ff-only"]
 
 # Non-blocking background actions (don't wait 1h for caffeinate to finish)
 DETACHED_ACTIONS = {"stay_awake_1h"}
