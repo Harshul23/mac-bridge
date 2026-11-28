@@ -1,6 +1,8 @@
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -91,6 +93,202 @@ for _proj_name, _proj_path in ALLOWED_PROJECTS.items():
 # Non-blocking background actions (don't wait 1h for caffeinate to finish)
 DETACHED_ACTIONS = {"stay_awake_1h"}
 
+# --- Terminal command requests (CMD: issues) ---
+# CMD runs command *profiles* approved in the LOCAL config file (~/.config/mac-bridge/config.json,
+# key "allowed_commands"). An issue can only pick a profile and supply validated arguments; it can
+# never supply the executable or an arbitrary shell line. Only the Mac's owner edits the config.
+CMD_NAME_RE = re.compile(r"^[a-z0-9_]{1,40}$")
+CMD_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+CMD_TIMEOUT_DEFAULT = 120
+CMD_TIMEOUT_MAX = 900
+CMD_OUTPUT_TAIL = 3500
+# Executables must live in one of these directories (or resolve there via PATH).
+ALLOWED_BIN_DIRS = tuple(
+    d if d.endswith("/") else d + "/"
+    for d in (
+        "/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin",
+        str(Path.home() / ".local/bin"),
+    )
+)
+# Minimal, non-interactive environment for commands. git uses ~/.gitconfig and the gh
+# credential helper via HOME; prompts are disabled so a command can never hang waiting for input.
+CMD_ENV = {
+    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+    "HOME": str(Path.home()),
+    "LANG": "en_US.UTF-8",
+    "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
+    "GIT_TERMINAL_PROMPT": "0",
+    "GCM_INTERACTIVE": "never",
+    "NONINTERACTIVE": "1",
+    "CI": "1",
+    "npm_config_yes": "true",
+}
+_cmd_lock = threading.Lock()  # one terminal command at a time
+
+# Output redaction: command results are posted to the (private) queue repo, but a build
+# log can still leak a token. Mask common secret shapes before anything is posted.
+_SECRET_RES = [
+    re.compile(r"(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})"),
+    re.compile(r"(?i)\b(token|password|passwd|secret|api[_-]?key|authorization)([\"']?\s*[:=]\s*[\"']?)([^\s\"']{8,})"),
+]
+
+
+def redact(text: str) -> str:
+    text = _SECRET_RES[0].sub("***", text)
+    return _SECRET_RES[1].sub(lambda m: m.group(1) + m.group(2) + "***", text)
+
+
+def load_command_profiles(raw) -> dict:
+    """Validate 'allowed_commands' from config.json. Bad entries are skipped with a log line,
+    never fatal, so a typo in one profile can't take down the worker."""
+    profiles: dict[str, dict] = {}
+    if raw in (None, {}):
+        return profiles
+    if not isinstance(raw, dict):
+        print("config: 'allowed_commands' must be an object; ignoring it.", flush=True)
+        return profiles
+    for name, spec in raw.items():
+        name = str(name)
+        if not CMD_NAME_RE.match(name) or not isinstance(spec, dict):
+            print(f"config: skipping invalid command profile {name!r}.", flush=True)
+            continue
+        argv = spec.get("argv")
+        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
+            print(f"config: profile {name!r} needs a non-empty string list 'argv'; skipping.", flush=True)
+            continue
+        exe = argv[0]
+        if "/" in exe:
+            exe_path = Path(exe).expanduser()
+            resolved = str(exe_path)
+            if not resolved.startswith(ALLOWED_BIN_DIRS) or not exe_path.is_file():
+                print(f"config: profile {name!r} executable must be an existing file under "
+                      f"{ALLOWED_BIN_DIRS}; skipping.", flush=True)
+                continue
+        else:
+            resolved = shutil.which(exe) or ""
+            if not resolved or not resolved.startswith(ALLOWED_BIN_DIRS):
+                print(f"config: profile {name!r} executable {exe!r} not found under "
+                      f"{ALLOWED_BIN_DIRS}; skipping.", flush=True)
+                continue
+        args_spec = spec.get("args") or {}
+        if not isinstance(args_spec, dict):
+            print(f"config: profile {name!r} 'args' must be an object; skipping.", flush=True)
+            continue
+        arg_re = None
+        if "regex" in args_spec:
+            try:
+                arg_re = re.compile(args_spec["regex"])
+            except (re.error, TypeError):
+                print(f"config: profile {name!r} has an invalid args regex; skipping.", flush=True)
+                continue
+        try:
+            max_args = int(args_spec.get("max", 4 if arg_re is not None else 0))
+            timeout = min(max(int(spec.get("timeout", CMD_TIMEOUT_DEFAULT)), 1), CMD_TIMEOUT_MAX)
+        except (TypeError, ValueError):
+            print(f"config: profile {name!r} has invalid timeout/args.max; skipping.", flush=True)
+            continue
+        profiles[name] = {
+            "argv": [resolved] + argv[1:],
+            "cwd": str(spec.get("cwd", "builds")),
+            "project_arg": bool(spec.get("project_arg", False)),
+            "join_args": bool(spec.get("join_args", False)),
+            "arg_re": arg_re,
+            "max_args": max_args,
+            "timeout": timeout,
+        }
+    return profiles
+
+
+CMD_PROFILES = load_command_profiles(_cfg.get("allowed_commands"))
+
+
+def resolve_cmd_cwd(profile: dict, args: list[str]) -> tuple[Path, list[str]]:
+    """Resolve the working directory for a command. Always confined to WORKSPACE (builds),
+    a configured allowed_projects path, or one validated subfolder below them."""
+    kind = profile["cwd"]
+    if kind == "workspace":
+        root = WORKSPACE
+    elif kind in ("builds", "projects"):
+        root = BUILD_ROOT
+    elif kind.startswith("project:"):
+        key = kind.split(":", 1)[1]
+        if key not in ALLOWED_PROJECTS:
+            raise ValueError(f"profile cwd references unknown allowed_projects entry `{key}`.")
+        root = Path(str(ALLOWED_PROJECTS[key])).expanduser().resolve()
+    else:
+        raise ValueError("profile cwd must be `workspace`, `builds` or `project:<name>`.")
+    if not profile["project_arg"]:
+        return root, args
+    if not args:
+        raise ValueError("this command needs a project folder name as its first argument.")
+    slug, rest = args[0], args[1:]
+    if not CMD_PROJECT_RE.match(slug):
+        raise ValueError("project folder must be letters, digits, `.`, `_`, `-` (no `/` or `..`).")
+    target = (root / slug).resolve()
+    if target != root and root not in target.parents:
+        raise ValueError("project path escapes its allowed root.")
+    if not target.is_dir():
+        raise ValueError(f"folder `{slug}` not found under `{root}`.")
+    return target, rest
+
+
+def run_command_profile(name: str, args: list[str]) -> str:
+    profile = CMD_PROFILES[name]
+    try:
+        cwd, args = resolve_cmd_cwd(profile, args)
+    except ValueError as err:
+        return f"Rejected: {err}"
+    if profile["join_args"] and args:
+        args = [" ".join(args)]
+    if len(args) > profile["max_args"]:
+        return f"Rejected: `{name}` takes at most {profile['max_args']} argument(s)."
+    if profile["arg_re"] is not None:
+        for arg in args:
+            if not profile["arg_re"].fullmatch(arg):
+                return f"Rejected: argument {arg!r} is not allowed for `{name}`."
+    elif args:
+        return f"Rejected: `{name}` takes no extra arguments."
+    argv = profile["argv"] + args
+    shown = redact(" ".join(argv))
+    if not _cmd_lock.acquire(blocking=False):
+        return "Busy: another terminal command is still running. Try again after it finishes."
+    try:
+        started = time.monotonic()
+        # start_new_session puts the command in its own process group so a timeout
+        # kills children it spawned (npm scripts, test runners), not just the top process.
+        proc = subprocess.Popen(
+            argv, cwd=cwd, shell=False, env=CMD_ENV, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
+        )
+        timed_out = False
+        try:
+            out, err = proc.communicate(timeout=profile["timeout"])
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.kill()
+            out, err = proc.communicate()
+        elapsed = int(time.monotonic() - started)
+        if timed_out:
+            return f"`{shown}` hit the {profile['timeout']}s limit; the process and its children were killed."
+        out = (out or "").strip()
+        err = (err or "").strip()
+        combined = (out + ("\n" if out and err else "") + err).strip()
+        tail = redact(combined[-CMD_OUTPUT_TAIL:])
+        cut = "\n(output truncated, last part shown)" if len(combined) > CMD_OUTPUT_TAIL else ""
+        return (
+            f"`{shown}` in `{cwd}` exited **{proc.returncode}** in {elapsed}s.\n"
+            f"```\n{tail or '(no output)'}\n```{cut}"
+        )
+    except Exception as err:
+        return f"Failed to run `{name}`: {err}"
+    finally:
+        _cmd_lock.release()
+
+
 _lock = threading.Lock()
 _in_flight: set[str] = set()
 
@@ -133,6 +331,14 @@ def execute_issue(title: str, body: str) -> str:
         output = run_cmd(cmd, timeout=20)
         return f"```\n{output[:3500] or '(no output)'}\n```"
 
+    if title.startswith("CMD:"):
+        parts = title.removeprefix("CMD:").strip().split()
+        name = parts[0] if parts else ""
+        if name not in CMD_PROFILES:
+            allowed = "`, `".join(CMD_PROFILES) or "(none configured in ~/.config/mac-bridge/config.json)"
+            return f"Rejected command `{name}`.\nAllowed: `{allowed}`"
+        return run_command_profile(name, parts[1:])
+
     if title.startswith("NOTE:"):
         filename = title.removeprefix("NOTE:").strip()
         try:
@@ -153,7 +359,7 @@ def execute_issue(title: str, body: str) -> str:
         content = target.read_text(encoding="utf-8", errors="replace")[:3500]
         return f"```\n{content or '(empty file)'}\n```"
 
-    return "Ignored: title must start with `RUN:`, `NOTE:`, `READ:`, or `BUILD:`."
+    return "Ignored: title must start with `RUN:`, `CMD:`, `NOTE:`, `READ:`, or `BUILD:`."
 
 
 def gh_comment(number: str, body: str) -> None:
@@ -205,8 +411,22 @@ def open_project_page(project: Path, rel: str) -> str:
     return f"Opened `{real}` in the default browser (local file, no server)."
 
 
+def notify_local(title: str, message: str) -> None:
+    """Best-effort macOS notification so the owner sees a result on the Mac itself
+    without anyone polling GitHub. Local only: no network, no credentials."""
+    try:
+        subprocess.run(
+            ["/usr/bin/osascript", "-e",
+             f"display notification {json.dumps(message[:200])} with title {json.dumps(title)}"],
+            timeout=10, capture_output=True,
+        )
+    except Exception as err:
+        print(f"Local notification failed: {err}", flush=True)
+
+
 def run_build(number: str, slug: str, request: str, model: str = "", open_rel: str = "") -> None:
     """Runs in its own thread. The issue is already closed (claimed) before this starts."""
+    status = "UNKNOWN"
     try:
         project = BUILD_ROOT / slug
         project.mkdir(parents=True, exist_ok=True)
@@ -255,6 +475,10 @@ def run_build(number: str, slug: str, request: str, model: str = "", open_rel: s
     try:
         gh_comment(number, reply)
         print(f"[#{number}] BUILD reported.", flush=True)
+        notify_local(
+            f"Mac bridge: build {slug} finished",
+            f"Status {status} - BUILD RESULT posted on issue #{number}.",
+        )
     except Exception as err:
         print(f"[#{number}] BUILD finished but comment failed: {err}", flush=True)
     finally:
@@ -324,7 +548,7 @@ def process_issue(number: str, source: str) -> None:
             run_cmd(["gh", "issue", "close", number, "--repo", REPO, "--comment", reply])
             return
 
-        # RUN:/NOTE:/READ:/ignored: original order, comment THEN close, so callers
+        # RUN:/CMD:/NOTE:/READ:/ignored: original order, comment THEN close, so callers
         # waiting for the issue to close always find the result already posted.
         if reply is None:
             print(f"[#{number}] ({source}) -> {title}", flush=True)
