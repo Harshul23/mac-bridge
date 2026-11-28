@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Post-exit reporter for interactive Gemini CLI sessions launched by mac-bridge."""
+"""Post-exit reporter for interactive Antigravity CLI sessions launched by mac-bridge."""
 
 from __future__ import annotations
 
@@ -136,18 +136,16 @@ def report_task(task_dir: Path, exit_code: int) -> int:
         target_label = "bridge:done" if exit_code == 0 else "bridge:failed"
 
         sections: list[str] = [
-            f"### Gemini CLI Session {outcome} (`#{issue_number}`)",
+            f"### Antigravity CLI Session {outcome} (`#{issue_number}`)",
             "",
             f"- **Project:** `{project_key}` (`{project_dir}`)",
             f"- **Exit Code:** `{exit_code}`",
             f"- **Duration:** `{duration}`",
         ]
 
-        sections.append("\n#### Turn Milestones")
         if milestones:
+            sections.append("\n#### Session Notes")
             sections.extend(f"- {m}" for m in milestones)
-        else:
-            sections.append("- _(no turn milestones recorded)_")
 
         if is_git:
             sections.append("\n#### Git Status (`--short`)")

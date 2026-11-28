@@ -9,29 +9,47 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from redaction import redact_text
 
-CONFIG_PATH = Path.home() / ".config/mac-bridge/config.json"
-STATE_DIR = Path.home() / ".local/state/mac-bridge"
+CONFIG_PATH = Path(os.environ.get("MACBRIDGE_CONFIG", str(Path.home() / ".config/mac-bridge/config.json"))).expanduser()
+STATE_DIR = Path(os.environ.get("MACBRIDGE_STATE_DIR", str(Path.home() / ".local/state/mac-bridge"))).expanduser()
 LOCK_DIR = STATE_DIR / "locks"
 TASKS_DIR = STATE_DIR / "tasks"
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPORTER_SCRIPT = SCRIPT_DIR / "report_result.py"
 
-VALID_APPROVAL_MODES = ("default", "auto_edit", "yolo", "plan")
 BRIDGE_LABELS = {
     "bridge:queued": ("fbca04", "Queued for Mac Bridge"),
-    "bridge:running": ("0e8a16", "Interactive Gemini CLI session running"),
+    "bridge:running": ("0e8a16", "Interactive Antigravity CLI session running"),
     "bridge:done": ("1d76db", "Mac Bridge session completed"),
     "bridge:failed": ("d93f0b", "Mac Bridge session failed"),
 }
 TERMINAL_LABELS = {"bridge:running", "bridge:done", "bridge:failed"}
 MAX_PROMPT_CHARS = 20000
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_AGY_FALLBACK_CANDIDATES = (
+    "~/.local/bin/agy",
+    "/opt/homebrew/bin/agy",
+    "/usr/local/bin/agy",
+)
+
+
+@dataclass
+class RuntimeConfig:
+    repo: str
+    allowed_author: str
+    port: int
+    workspace: Path
+    agy_bin: Path
+    redact_env_files: bool
+    max_comment_chars: int
+    allowed_projects: dict[str, str]
+    allowed_actions: dict[str, list[str]]
 
 
 def _ensure_private_dir(path: Path) -> None:
@@ -52,72 +70,123 @@ def _write_private_file(path: Path, content: str, mode: int = 0o600) -> None:
         pass
 
 
-def load_config() -> dict:
-    if not CONFIG_PATH.is_file():
+def load_config(config_path: Path = CONFIG_PATH) -> dict:
+    if not config_path.is_file():
         raise SystemExit(
-            f"Missing config at {CONFIG_PATH}. Run install.sh or create it with "
+            f"Missing config at {config_path}. Run install.sh or create it with "
             "'repo' and 'allowed_author'."
         )
     try:
-        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        data = json.loads(config_path.read_text(encoding="utf-8"))
     except ValueError as err:
-        raise SystemExit(f"Invalid JSON in {CONFIG_PATH}: {err}") from err
+        raise SystemExit(f"Invalid JSON in {config_path}: {err}") from err
     for key in ("repo", "allowed_author"):
         if not isinstance(data.get(key), str) or not data[key].strip():
-            raise SystemExit(f"Missing required string '{key}' in {CONFIG_PATH}.")
+            raise SystemExit(f"Missing required string '{key}' in {config_path}.")
     return data
 
 
-_cfg = load_config()
-REPO: str = _cfg["repo"].strip()
-ALLOWED_AUTHOR: str = _cfg["allowed_author"].strip()
-PORT: int = int(os.environ.get("MACBRIDGE_PORT", _cfg.get("port", 8765)))
+def resolve_agy_bin(cfg: dict) -> Path:
+    """Resolve agy binary from MACBRIDGE_AGY, config 'agy_bin', PATH, or standard install paths."""
+    env_override = os.environ.get("MACBRIDGE_AGY", "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
 
-WORKSPACE = Path(os.environ.get("MACBRIDGE_WORKSPACE", _cfg.get("workspace", "~/agent-workspace"))).expanduser().resolve()
-WORKSPACE.mkdir(parents=True, exist_ok=True)
+    cfg_bin = cfg.get("agy_bin")
+    if isinstance(cfg_bin, str) and cfg_bin.strip():
+        return Path(cfg_bin.strip()).expanduser()
 
-_default_gemini = shutil.which("gemini") or "/opt/homebrew/bin/gemini"
-GEMINI_BIN = Path(os.environ.get("MACBRIDGE_GEMINI", _cfg.get("gemini_bin") or _default_gemini)).expanduser()
-APPROVAL_MODE: str = str(os.environ.get("MACBRIDGE_APPROVAL_MODE", _cfg.get("approval_mode", "default"))).strip()
-if APPROVAL_MODE not in VALID_APPROVAL_MODES:
-    raise SystemExit(f"'approval_mode' must be one of: {', '.join(VALID_APPROVAL_MODES)}")
-REDACT_ENV_FILES: bool = bool(_cfg.get("redact_env_files", True))
-MAX_COMMENT_CHARS: int = int(_cfg.get("max_comment_chars", 6000))
+    which_agy = shutil.which("agy")
+    if which_agy:
+        return Path(which_agy)
 
-ALLOWED_PROJECTS: dict[str, str] = _cfg.get("allowed_projects") or {}
-if not isinstance(ALLOWED_PROJECTS, dict):
-    raise SystemExit(f"'allowed_projects' in {CONFIG_PATH} must be an object mapping name -> path.")
+    for candidate in _AGY_FALLBACK_CANDIDATES:
+        p = Path(candidate).expanduser()
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
 
-for _dir in (STATE_DIR, LOCK_DIR, TASKS_DIR):
-    _ensure_private_dir(_dir)
+    return Path(_AGY_FALLBACK_CANDIDATES[0]).expanduser()
 
-# Strict allowlist for quick RUN: actions (non-task utilities)
-ALLOWED_ACTIONS: dict[str, list[str]] = {
-    "system_status": ["/usr/bin/pmset", "-g", "batt"],
-    "thermal_state": ["/usr/bin/pmset", "-g", "therm"],
-    "disk_free": ["/bin/df", "-h", "/"],
-    "top_memory": ["/usr/bin/top", "-l", "1", "-o", "mem", "-n", "10", "-stats", "pid,command,mem,cpu"],
-    "stay_awake_1h": ["/usr/bin/caffeinate", "-dimsu", "-t", "3600"],
-    "lock_screen": ["/usr/bin/pmset", "displaysleepnow"],
-    "read_clipboard": ["/usr/bin/pbpaste"],
-    "open_workspace": ["/usr/bin/open", str(WORKSPACE)],
-    "list_workspace": ["/bin/ls", "-la", str(WORKSPACE)],
-    "gemini_version": [str(GEMINI_BIN), "--version"],
-}
 
-for _proj_name, _proj_path in ALLOWED_PROJECTS.items():
-    if not re.match(r"^[a-zA-Z0-9_-]+$", str(_proj_name)):
-        continue
-    _proj_dir = Path(str(_proj_path)).expanduser()
-    ALLOWED_ACTIONS[f"git_status_{_proj_name}"] = ["/usr/bin/git", "-C", str(_proj_dir), "status", "-sb"]
-    ALLOWED_ACTIONS[f"git_pull_{_proj_name}"] = ["/usr/bin/git", "-C", str(_proj_dir), "pull", "--ff-only"]
+def validate_agy_bin(agy_bin: Path) -> Path:
+    """Validate that agy_bin exists and is executable."""
+    resolved = agy_bin.expanduser()
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        raise ValueError(
+            f"Antigravity CLI not found or not executable at `{resolved}`. "
+            "Set `agy_bin` in `~/.config/mac-bridge/config.json` or `MACBRIDGE_AGY`."
+        )
+    return resolved
 
+
+def build_allowed_actions(workspace: Path, agy_bin: Path, allowed_projects: dict[str, str]) -> dict[str, list[str]]:
+    actions: dict[str, list[str]] = {
+        "system_status": ["/usr/bin/pmset", "-g", "batt"],
+        "thermal_state": ["/usr/bin/pmset", "-g", "therm"],
+        "disk_free": ["/bin/df", "-h", "/"],
+        "top_memory": ["/usr/bin/top", "-l", "1", "-o", "mem", "-n", "10", "-stats", "pid,command,mem,cpu"],
+        "stay_awake_1h": ["/usr/bin/caffeinate", "-dimsu", "-t", "3600"],
+        "lock_screen": ["/usr/bin/pmset", "displaysleepnow"],
+        "read_clipboard": ["/usr/bin/pbpaste"],
+        "open_workspace": ["/usr/bin/open", str(workspace)],
+        "list_workspace": ["/bin/ls", "-la", str(workspace)],
+        "agy_version": [str(agy_bin), "--version"],
+    }
+    for proj_name, proj_path in allowed_projects.items():
+        if not re.match(r"^[a-zA-Z0-9_-]+$", str(proj_name)):
+            continue
+        proj_dir = Path(str(proj_path)).expanduser()
+        actions[f"git_status_{proj_name}"] = ["/usr/bin/git", "-C", str(proj_dir), "status", "-sb"]
+        actions[f"git_pull_{proj_name}"] = ["/usr/bin/git", "-C", str(proj_dir), "pull", "--ff-only"]
+    return actions
+
+
+def init_runtime(config_path: Path = CONFIG_PATH) -> RuntimeConfig:
+    cfg = load_config(config_path)
+    repo = cfg["repo"].strip()
+    allowed_author = cfg["allowed_author"].strip()
+    port = int(os.environ.get("MACBRIDGE_PORT", cfg.get("port", 8765)))
+    workspace = Path(os.environ.get("MACBRIDGE_WORKSPACE", cfg.get("workspace", "~/agent-workspace"))).expanduser().resolve()
+    workspace.mkdir(parents=True, exist_ok=True)
+    agy_bin = resolve_agy_bin(cfg)
+    redact_env_files = bool(cfg.get("redact_env_files", True))
+    max_comment_chars = int(cfg.get("max_comment_chars", 6000))
+
+    allowed_projects = cfg.get("allowed_projects") or {}
+    if not isinstance(allowed_projects, dict):
+        raise SystemExit(f"'allowed_projects' in {config_path} must be an object mapping name -> path.")
+
+    for d in (STATE_DIR, LOCK_DIR, TASKS_DIR):
+        _ensure_private_dir(d)
+
+    allowed_actions = build_allowed_actions(workspace, agy_bin, allowed_projects)
+    return RuntimeConfig(
+        repo=repo,
+        allowed_author=allowed_author,
+        port=port,
+        workspace=workspace,
+        agy_bin=agy_bin,
+        redact_env_files=redact_env_files,
+        max_comment_chars=max_comment_chars,
+        allowed_projects=allowed_projects,
+        allowed_actions=allowed_actions,
+    )
+
+
+_runtime: RuntimeConfig | None = None
 DETACHED_ACTIONS = {"stay_awake_1h"}
 
 _lock = threading.Lock()
 _in_flight: set[str] = set()
 _labels_ensured = False
 _labels_lock = threading.Lock()
+
+
+def get_runtime() -> RuntimeConfig:
+    global _runtime
+    if _runtime is None:
+        _runtime = init_runtime()
+    return _runtime
 
 
 def run_cmd(args: list[str], timeout: int = 25) -> str:
@@ -133,10 +202,13 @@ def run_cmd(args: list[str], timeout: int = 25) -> str:
     return res.stdout.strip()
 
 
-def gh_comment(number: str, body: str) -> None:
+def gh_comment(number: str, body: str, repo: str | None = None, max_chars: int | None = None) -> None:
+    rt = get_runtime()
+    target_repo = repo or rt.repo
+    limit = max_chars if max_chars is not None else rt.max_comment_chars
     res = subprocess.run(
-        ["gh", "issue", "comment", number, "--repo", REPO, "--body-file", "-"],
-        input=redact_text(body)[:MAX_COMMENT_CHARS],
+        ["gh", "issue", "comment", number, "--repo", target_repo, "--body-file", "-"],
+        input=redact_text(body)[:limit],
         shell=False,
         capture_output=True,
         text=True,
@@ -146,8 +218,9 @@ def gh_comment(number: str, body: str) -> None:
         raise RuntimeError(res.stderr.strip() or "gh issue comment failed")
 
 
-def ensure_bridge_labels() -> None:
+def ensure_bridge_labels(repo: str | None = None) -> None:
     global _labels_ensured
+    target_repo = repo or get_runtime().repo
     with _labels_lock:
         if _labels_ensured:
             return
@@ -155,7 +228,7 @@ def ensure_bridge_labels() -> None:
             try:
                 run_cmd([
                     "gh", "label", "create", name,
-                    "--repo", REPO,
+                    "--repo", target_repo,
                     "--color", color,
                     "--description", desc,
                     "--force",
@@ -165,25 +238,32 @@ def ensure_bridge_labels() -> None:
         _labels_ensured = True
 
 
-def safe_workspace_file(filename: str) -> Path:
+def safe_workspace_file(filename: str, workspace: Path | None = None) -> Path:
+    root = workspace or get_runtime().workspace
     if not filename or "/" in filename or "\\" in filename or filename.startswith("."):
         raise ValueError("Flat filenames only (e.g. `notes.md`).")
-    target = (WORKSPACE / filename).resolve()
-    if WORKSPACE not in target.parents:
+    target = (root / filename).resolve()
+    if root not in target.parents:
         raise ValueError("Path escapes ~/agent-workspace.")
     return target
 
 
-def execute_utility_issue(title: str, body: str) -> str | None:
+def execute_utility_issue(title: str, body: str, rt: RuntimeConfig | None = None) -> str | None:
     """Handle synchronous utility prefixes (RUN:, NOTE:, READ:, retired CMD:).
     Returns reply string if handled, or None if the issue is an interactive task."""
+    rt = rt or get_runtime()
     title = title.strip()
 
     if title.startswith("RUN:"):
         action = title.removeprefix("RUN:").strip()
-        if action not in ALLOWED_ACTIONS:
-            return f"Rejected action `{action}`.\nAllowed: `{', '.join(ALLOWED_ACTIONS.keys())}`"
-        cmd = ALLOWED_ACTIONS[action]
+        if action not in rt.allowed_actions:
+            return f"Rejected action `{action}`.\nAllowed: `{', '.join(rt.allowed_actions.keys())}`"
+        cmd = rt.allowed_actions[action]
+        if action == "agy_version":
+            try:
+                validate_agy_bin(rt.agy_bin)
+            except ValueError as err:
+                return f"Rejected: {err}"
         if action in DETACHED_ACTIONS:
             subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return f"Started background action `{action}`."
@@ -194,13 +274,13 @@ def execute_utility_issue(title: str, body: str) -> str | None:
         return (
             "Rejected: `CMD:` (`allowed_commands`) has been retired. "
             "Open a task issue targeting a configured `allowed_projects` entry "
-            "(e.g. `TASK: <project> <request>`) to run interactively in Gemini CLI."
+            "(e.g. `TASK: <project> <request>`) to run interactively in Antigravity CLI."
         )
 
     if title.startswith("NOTE:"):
         filename = title.removeprefix("NOTE:").strip()
         try:
-            target = safe_workspace_file(filename)
+            target = safe_workspace_file(filename, rt.workspace)
         except ValueError as err:
             return f"Rejected: {err}"
         target.write_text((body or "")[:20000], encoding="utf-8")
@@ -209,7 +289,7 @@ def execute_utility_issue(title: str, body: str) -> str | None:
     if title.startswith("READ:"):
         filename = title.removeprefix("READ:").strip()
         try:
-            target = safe_workspace_file(filename)
+            target = safe_workspace_file(filename, rt.workspace)
         except ValueError as err:
             return f"Rejected: {err}"
         if not target.is_file():
@@ -226,12 +306,17 @@ def _sanitize_prompt(text: str) -> str:
     return cleaned.strip()
 
 
-def parse_task_issue(title: str, body: str) -> tuple[str, Path, str]:
+def parse_task_issue(
+    title: str,
+    body: str,
+    allowed_projects: dict[str, str] | None = None,
+) -> tuple[str, Path, str]:
     """Resolve (project_key, project_dir, sanitized_prompt) from issue title/body.
 
     Raises ValueError with a user-facing explanation if invalid.
     """
-    if not ALLOWED_PROJECTS:
+    projects = get_runtime().allowed_projects if allowed_projects is None else allowed_projects
+    if not projects:
         raise ValueError("No `allowed_projects` configured in `~/.config/mac-bridge/config.json`.")
 
     body_project = ""
@@ -252,13 +337,13 @@ def parse_task_issue(title: str, body: str) -> tuple[str, Path, str]:
     title_task = title_clean
 
     upper_title = title_clean.upper()
-    for prefix in ("TASK:", "GEMINI:", "BUILD:"):
+    for prefix in ("TASK:", "AGY:", "BUILD:"):
         if upper_title.startswith(prefix):
             rest = title_clean[len(prefix):].strip()
             if not body_project and rest:
                 parts = rest.split(None, 1)
                 candidate = parts[0].strip("[]():")
-                if candidate in ALLOWED_PROJECTS:
+                if candidate in projects:
                     title_project = candidate
                     title_task = parts[1].strip(" -:\t") if len(parts) > 1 else ""
                 else:
@@ -270,24 +355,24 @@ def parse_task_issue(title: str, body: str) -> tuple[str, Path, str]:
         if ":" in title_clean and not body_project:
             prefix_part, remainder = title_clean.split(":", 1)
             candidate = prefix_part.strip()
-            if candidate in ALLOWED_PROJECTS:
+            if candidate in projects:
                 title_project = candidate
                 title_task = remainder.strip()
 
     project_key = body_project or title_project
     if not project_key:
-        allowed_keys = "`, `".join(ALLOWED_PROJECTS.keys())
+        allowed_keys = "`, `".join(projects.keys())
         raise ValueError(
             "Could not resolve target project from issue. "
             f"Use `TASK: <project> <summary>`, `<project>: <summary>`, or `PROJECT: <project>` in the body. "
             f"Configured `allowed_projects`: `{allowed_keys}`."
         )
 
-    if project_key not in ALLOWED_PROJECTS:
-        allowed_keys = "`, `".join(ALLOWED_PROJECTS.keys())
+    if project_key not in projects:
+        allowed_keys = "`, `".join(projects.keys())
         raise ValueError(f"Unknown project `{project_key}`. Configured `allowed_projects`: `{allowed_keys}`.")
 
-    project_dir = Path(str(ALLOWED_PROJECTS[project_key])).expanduser().resolve()
+    project_dir = Path(str(projects[project_key])).expanduser().resolve()
     if not project_dir.is_dir():
         raise ValueError(f"Configured directory for `{project_key}` does not exist: `{project_dir}`.")
 
@@ -336,13 +421,13 @@ def _read_lock_info(lock_path: Path) -> tuple[int | None, float]:
         return None, mtime
 
 
-def acquire_issue_lock(number: str) -> Path | None:
+def acquire_issue_lock(number: str, lock_dir: Path = LOCK_DIR) -> Path | None:
     """Atomically acquire ~/.local/state/mac-bridge/locks/issue-<num>.lock via O_CREAT | O_EXCL.
 
     Returns the lock Path on success, or None if a live lock already exists.
     """
-    _ensure_private_dir(LOCK_DIR)
-    lock_path = LOCK_DIR / f"issue-{number}.lock"
+    _ensure_private_dir(lock_dir)
+    lock_path = lock_dir / f"issue-{number}.lock"
 
     for attempt in range(2):
         try:
@@ -384,9 +469,23 @@ def stage_task(
     project_dir: Path,
     prompt: str,
     lock_path: Path,
+    *,
+    tasks_dir: Path = TASKS_DIR,
+    repo: str | None = None,
+    agy_bin: Path | None = None,
+    redact_env_files: bool | None = None,
+    max_comment_chars: int | None = None,
+    reporter_script: Path = REPORTER_SCRIPT,
 ) -> tuple[Path, Path]:
     """Stage prompt.txt (0600), meta.json (0600), and launch.sh (0700) under tasks/<num>/."""
-    task_dir = TASKS_DIR / number
+    if repo is None or agy_bin is None or redact_env_files is None or max_comment_chars is None:
+        rt = get_runtime()
+        repo = rt.repo if repo is None else repo
+        agy_bin = rt.agy_bin if agy_bin is None else agy_bin
+        redact_env_files = rt.redact_env_files if redact_env_files is None else redact_env_files
+        max_comment_chars = rt.max_comment_chars if max_comment_chars is None else max_comment_chars
+
+    task_dir = tasks_dir / number
     _ensure_private_dir(task_dir)
 
     # Clear leftover per-run state files if an issue is explicitly re-run after clearing labels
@@ -400,14 +499,14 @@ def stage_task(
     now_iso = datetime.now(timezone.utc).isoformat()
     meta = {
         "issue_number": number,
-        "repo": REPO,
+        "repo": repo,
         "project_key": project_key,
         "project_dir": str(project_dir),
         "started_at": now_iso,
         "started_at_epoch": now_epoch,
-        "approval_mode": APPROVAL_MODE,
-        "redact_env_files": REDACT_ENV_FILES,
-        "max_comment_chars": MAX_COMMENT_CHARS,
+        "agy_bin": str(agy_bin),
+        "redact_env_files": redact_env_files,
+        "max_comment_chars": max_comment_chars,
         "lock_file": str(lock_path),
     }
     meta_path = task_dir / "meta.json"
@@ -415,11 +514,10 @@ def stage_task(
 
     q_task_dir = shlex.quote(str(task_dir))
     q_proj_dir = shlex.quote(str(project_dir))
-    q_gemini = shlex.quote(str(GEMINI_BIN))
-    q_mode = shlex.quote(APPROVAL_MODE)
+    q_agy = shlex.quote(str(agy_bin))
     q_lock = shlex.quote(str(lock_path))
     q_python = shlex.quote(sys.executable)
-    q_reporter = shlex.quote(str(REPORTER_SCRIPT))
+    q_reporter = shlex.quote(str(reporter_script))
     q_issue = shlex.quote(number)
     q_proj_key = shlex.quote(project_key)
 
@@ -430,13 +528,10 @@ ISSUE_NUM={q_issue}
 PROJECT_KEY={q_proj_key}
 TASK_DIR={q_task_dir}
 PROJECT_DIR={q_proj_dir}
-GEMINI_BIN={q_gemini}
-APPROVAL_MODE={q_mode}
+AGY_BIN={q_agy}
 LOCK_FILE={q_lock}
 PYTHON_BIN={q_python}
 REPORTER_BIN={q_reporter}
-
-export MAC_BRIDGE_TASK_DIR="$TASK_DIR"
 
 # Update lock file atomically to track this interactive shell PID
 "$PYTHON_BIN" -c 'import json, os, sys, time; p = sys.argv[1]; tmp = p + ".tmp"; fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600); f = os.fdopen(fd, "w"); f.write(json.dumps({{"pid": int(sys.argv[2]), "issue_number": sys.argv[3], "timestamp": time.time()}}) + "\\n"); f.close(); os.replace(tmp, p)' "$LOCK_FILE" "$$" "$ISSUE_NUM" || true
@@ -454,10 +549,9 @@ trap cleanup_and_report EXIT
 cd "$PROJECT_DIR" || exit 1
 echo "=== Mac Bridge Task #$ISSUE_NUM (project: $PROJECT_KEY) ==="
 echo "Directory: $PROJECT_DIR"
-echo "Approval mode: $APPROVAL_MODE"
 echo ""
 
-"$GEMINI_BIN" --approval-mode "$APPROVAL_MODE" -i "$(< "$TASK_DIR/prompt.txt")"
+"$AGY_BIN" --prompt-interactive "$(< "$TASK_DIR/prompt.txt")"
 """
     launch_path = task_dir / "launch.sh"
     _write_private_file(launch_path, launch_script, mode=0o700)
@@ -487,9 +581,17 @@ def launch_in_terminal(launch_path: Path) -> None:
         raise RuntimeError(res.stderr.strip() or f"osascript exited with {res.returncode}")
 
 
-def process_issue(number: str, source: str) -> None:
+def process_issue(
+    number: str,
+    source: str,
+    rt: RuntimeConfig | None = None,
+    *,
+    lock_dir: Path = LOCK_DIR,
+    tasks_dir: Path = TASKS_DIR,
+) -> None:
     if not re.fullmatch(r"\d+", number):
         return
+    rt = rt or get_runtime()
 
     with _lock:
         if number in _in_flight:
@@ -503,7 +605,7 @@ def process_issue(number: str, source: str) -> None:
     try:
         # Never trust webhook payload fields: re-read authoritative state from GitHub.
         issue = json.loads(run_cmd([
-            "gh", "issue", "view", number, "--repo", REPO,
+            "gh", "issue", "view", number, "--repo", rt.repo,
             "--json", "state,title,body,author,labels",
         ]))
         if issue.get("state") != "OPEN":
@@ -518,16 +620,16 @@ def process_issue(number: str, source: str) -> None:
             if isinstance(lbl, dict)
         }
 
-        if author.lower() != ALLOWED_AUTHOR.lower():
-            gh_comment(number, f"Rejected: unauthorized author `{author}`.")
-            run_cmd(["gh", "issue", "close", number, "--repo", REPO])
+        if author.lower() != rt.allowed_author.lower():
+            gh_comment(number, f"Rejected: unauthorized author `{author}`.", repo=rt.repo, max_chars=rt.max_comment_chars)
+            run_cmd(["gh", "issue", "close", number, "--repo", rt.repo])
             return
 
-        utility_reply = execute_utility_issue(title, body)
+        utility_reply = execute_utility_issue(title, body, rt=rt)
         if utility_reply is not None:
             print(f"[#{number}] ({source}) -> {title}", flush=True)
-            gh_comment(number, utility_reply)
-            run_cmd(["gh", "issue", "close", number, "--repo", REPO])
+            gh_comment(number, utility_reply, repo=rt.repo, max_chars=rt.max_comment_chars)
+            run_cmd(["gh", "issue", "close", number, "--repo", rt.repo])
             print(f"[#{number}] Utility done & closed.", flush=True)
             return
 
@@ -537,44 +639,56 @@ def process_issue(number: str, source: str) -> None:
             print(f"[#{number}] ({source}) Skipping: already has label(s) {sorted(blocking_labels)}.", flush=True)
             return
 
-        # Validate project + prompt + gemini binary before acquiring lock / mutating labels
+        # Validate project + prompt + agy binary before acquiring lock / mutating labels
         try:
-            project_key, project_dir, prompt = parse_task_issue(title, body)
-            if not GEMINI_BIN.is_file() or not os.access(GEMINI_BIN, os.X_OK):
-                raise ValueError(f"Gemini CLI not found or not executable at `{GEMINI_BIN}`.")
+            project_key, project_dir, prompt = parse_task_issue(title, body, allowed_projects=rt.allowed_projects)
+            agy_bin = validate_agy_bin(rt.agy_bin)
         except ValueError as err:
-            ensure_bridge_labels()
-            gh_comment(number, f"Rejected: {err}")
-            run_cmd(["gh", "issue", "edit", number, "--repo", REPO, "--add-label", "bridge:failed"])
-            run_cmd(["gh", "issue", "close", number, "--repo", REPO])
+            ensure_bridge_labels(repo=rt.repo)
+            gh_comment(number, f"Rejected: {err}", repo=rt.repo, max_chars=rt.max_comment_chars)
+            run_cmd(["gh", "issue", "edit", number, "--repo", rt.repo, "--add-label", "bridge:failed"])
+            run_cmd(["gh", "issue", "close", number, "--repo", rt.repo])
             return
 
         # Atomic lock acquisition
-        lock_path = acquire_issue_lock(number)
+        lock_path = acquire_issue_lock(number, lock_dir=lock_dir)
         if lock_path is None:
             print(f"[#{number}] ({source}) Duplicate delivery ignored; live lock exists.", flush=True)
             return
 
         # Immediately apply bridge:running (and remove bridge:queued if present)
-        ensure_bridge_labels()
-        edit_cmd = ["gh", "issue", "edit", number, "--repo", REPO, "--add-label", "bridge:running"]
+        ensure_bridge_labels(repo=rt.repo)
+        edit_cmd = ["gh", "issue", "edit", number, "--repo", rt.repo, "--add-label", "bridge:running"]
         if "bridge:queued" in label_names:
             edit_cmd += ["--remove-label", "bridge:queued"]
         run_cmd(edit_cmd, timeout=25)
         label_applied = True
 
         # Stage prompt, metadata, and self-contained launch script
-        task_dir, launch_path = stage_task(number, project_key, project_dir, prompt, lock_path)
+        task_dir, launch_path = stage_task(
+            number,
+            project_key,
+            project_dir,
+            prompt,
+            lock_path,
+            tasks_dir=tasks_dir,
+            repo=rt.repo,
+            agy_bin=agy_bin,
+            redact_env_files=rt.redact_env_files,
+            max_comment_chars=rt.max_comment_chars,
+        )
 
-        print(f"[#{number}] ({source}) Launching interactive Gemini CLI for `{project_key}` in Terminal.app", flush=True)
+        print(f"[#{number}] ({source}) Launching interactive Antigravity CLI for `{project_key}` in Terminal.app", flush=True)
         launch_in_terminal(launch_path)
         launched = True
 
         gh_comment(
             number,
-            f"Interactive Gemini CLI session opened on Mac in `Terminal.app` for project `{project_key}` "
-            f"(`{project_dir}`, approval mode: `{APPROVAL_MODE}`).\n"
+            f"Interactive Antigravity CLI session opened on Mac in `Terminal.app` for project `{project_key}` "
+            f"(`{project_dir}`).\n"
             f"Staged task directory: `{task_dir}`",
+            repo=rt.repo,
+            max_chars=rt.max_comment_chars,
         )
         print(f"[#{number}] Terminal launched & acknowledged.", flush=True)
     except Exception as err:
@@ -583,13 +697,18 @@ def process_issue(number: str, source: str) -> None:
             if label_applied:
                 try:
                     run_cmd([
-                        "gh", "issue", "edit", number, "--repo", REPO,
+                        "gh", "issue", "edit", number, "--repo", rt.repo,
                         "--remove-label", "bridge:running", "--add-label", "bridge:failed",
                     ])
                 except Exception:
                     pass
                 try:
-                    gh_comment(number, f"Failed to launch interactive Gemini CLI session: `{err}`")
+                    gh_comment(
+                        number,
+                        f"Failed to launch interactive Antigravity CLI session: `{err}`",
+                        repo=rt.repo,
+                        max_chars=rt.max_comment_chars,
+                    )
                 except Exception:
                     pass
             if lock_path is not None:
@@ -601,9 +720,10 @@ def process_issue(number: str, source: str) -> None:
 
 def catch_up_sweep(reason: str) -> None:
     try:
+        rt = get_runtime()
         raw = run_cmd([
             "gh", "issue", "list",
-            "--repo", REPO,
+            "--repo", rt.repo,
             "--state", "open",
             "--json", "number",
             "--limit", "15",
@@ -612,7 +732,7 @@ def catch_up_sweep(reason: str) -> None:
         if issues:
             print(f"[Sweep:{reason}] Found {len(issues)} open issue(s).", flush=True)
         for issue in reversed(issues):
-            process_issue(str(issue["number"]), f"sweep:{reason}")
+            process_issue(str(issue["number"]), f"sweep:{reason}", rt=rt)
     except Exception as err:
         print(f"[Sweep:{reason}] Failed: {err}", flush=True)
 
@@ -676,10 +796,11 @@ class WebhookHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    rt = get_runtime()
     print("Running startup catch-up sweep...", flush=True)
     catch_up_sweep("startup")
 
     threading.Thread(target=wake_and_safety_monitor, daemon=True).start()
 
-    print(f"Listening for instant webhooks on http://127.0.0.1:{PORT}/webhook ...", flush=True)
-    HTTPServer(("127.0.0.1", PORT), WebhookHandler).serve_forever()
+    print(f"Listening for instant webhooks on http://127.0.0.1:{rt.port}/webhook ...", flush=True)
+    HTTPServer(("127.0.0.1", rt.port), WebhookHandler).serve_forever()

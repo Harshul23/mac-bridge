@@ -5,7 +5,6 @@ ENGINE_REPO="https://github.com/Harshul23/mac-bridge.git"
 INSTALL_DIR="$HOME/mac-bridge"
 CONFIG_DIR="$HOME/.config/mac-bridge"
 CONFIG_FILE="$CONFIG_DIR/config.json"
-GEMINI_SETTINGS="$HOME/.gemini/settings.json"
 AGENTS_DIR="$HOME/Library/LaunchAgents"
 ZSHRC="$HOME/.zshrc"
 
@@ -26,7 +25,7 @@ QUEUE_REPO="$GH_USER/mac-bridge-queue"
 MAC_USER="$(id -un)"
 PYTHON_BIN="$(command -v python3)"
 GH_BIN="$(command -v gh)"
-GEMINI_BIN="$(command -v gemini 2>/dev/null || echo "/opt/homebrew/bin/gemini")"
+AGY_BIN="$(command -v agy 2>/dev/null || echo "$HOME/.local/bin/agy")"
 
 # 1. Clone or fast-forward pull the engine repo
 if [ -d "$INSTALL_DIR/.git" ]; then
@@ -36,7 +35,7 @@ else
   echo "Cloning $ENGINE_REPO into $INSTALL_DIR..."
   git clone "$ENGINE_REPO" "$INSTALL_DIR"
 fi
-chmod +x "$INSTALL_DIR/mac.sh" "$INSTALL_DIR/install.sh" "$INSTALL_DIR/gemini_hook.py" "$INSTALL_DIR/report_result.py"
+chmod +x "$INSTALL_DIR/mac.sh" "$INSTALL_DIR/install.sh" "$INSTALL_DIR/report_result.py"
 
 # 2. Ensure gh-webhook extension and private queue repo exist
 if ! gh extension list | grep -q 'cli/gh-webhook'; then
@@ -53,16 +52,15 @@ fi
 mkdir -p "$CONFIG_DIR"
 if [ ! -f "$CONFIG_FILE" ]; then
   echo "Writing $CONFIG_FILE..."
-  "$PYTHON_BIN" - "$CONFIG_FILE" "$QUEUE_REPO" "$GH_USER" "$GEMINI_BIN" "$HOME/agent-workspace" <<'PY'
+  "$PYTHON_BIN" - "$CONFIG_FILE" "$QUEUE_REPO" "$GH_USER" "$AGY_BIN" "$HOME/agent-workspace" <<'PY'
 import json, sys
 from pathlib import Path
 
-out_path, repo, author, gemini_bin, workspace = sys.argv[1:6]
+out_path, repo, author, agy_bin, workspace = sys.argv[1:6]
 Path(out_path).write_text(json.dumps({
     "repo": repo,
     "allowed_author": author,
-    "gemini_bin": gemini_bin,
-    "approval_mode": "default",
+    "agy_bin": agy_bin,
     "redact_env_files": True,
     "max_comment_chars": 6000,
     "workspace": workspace,
@@ -73,68 +71,14 @@ else
   echo "Keeping existing $CONFIG_FILE."
 fi
 
-# 4. Register lightweight mac-bridge hooks in ~/.gemini/settings.json (no-op unless MAC_BRIDGE_TASK_DIR is set)
-mkdir -p "$(dirname "$GEMINI_SETTINGS")"
-"$PYTHON_BIN" - "$GEMINI_SETTINGS" "$PYTHON_BIN" "$INSTALL_DIR/gemini_hook.py" <<'PY'
-import json, sys
-from pathlib import Path
-
-settings_path = Path(sys.argv[1])
-python_bin, hook_script = sys.argv[2], sys.argv[3]
-
-if settings_path.is_file():
-    try:
-        data = json.loads(settings_path.read_text(encoding="utf-8"))
-    except ValueError:
-        data = {}
-else:
-    data = {}
-
-if not isinstance(data, dict):
-    data = {}
-
-hooks = data.setdefault("hooks", {})
-if not isinstance(hooks, dict):
-    hooks = {}
-    data["hooks"] = hooks
-
-def ensure_hook(event: str, name: str, cmd: str, timeout: int) -> None:
-    entries = hooks.setdefault(event, [])
-    if not isinstance(entries, list):
-        entries = []
-        hooks[event] = entries
-    for entry in entries:
-        if isinstance(entry, dict):
-            for h in entry.get("hooks", []):
-                if isinstance(h, dict) and h.get("name") == name:
-                    h["command"] = cmd
-                    h["type"] = "command"
-                    h["timeout"] = timeout
-                    return
-    entries.append({
-        "matcher": "*",
-        "hooks": [{
-            "name": name,
-            "type": "command",
-            "command": cmd,
-            "timeout": timeout,
-        }],
-    })
-
-ensure_hook("Notification", "mac-bridge-notification", f"{python_bin} {hook_script} --event Notification", 5000)
-ensure_hook("AfterAgent", "mac-bridge-after-agent", f"{python_bin} {hook_script} --event AfterAgent", 5000)
-
-settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-PY
-
-# 5. Source mac.sh from ~/.zshrc if absent
+# 4. Source mac.sh from ~/.zshrc if absent
 SOURCE_LINE='source "$HOME/mac-bridge/mac.sh"'
 if ! grep -Fq "$SOURCE_LINE" "$ZSHRC" 2>/dev/null; then
   printf '\n%s\n' "$SOURCE_LINE" >> "$ZSHRC"
   echo "Added mac.sh to $ZSHRC."
 fi
 
-# 6. Write and load LaunchAgents
+# 5. Write and load LaunchAgents
 mkdir -p "$AGENTS_DIR"
 WORKER_PLIST="$AGENTS_DIR/com.$MAC_USER.macbridge.worker.plist"
 FORWARDER_PLIST="$AGENTS_DIR/com.$MAC_USER.macbridge.forwarder.plist"
@@ -205,7 +149,7 @@ EOF
 launchctl unload "$WORKER_PLIST" "$FORWARDER_PLIST" 2>/dev/null || true
 launchctl load "$WORKER_PLIST" "$FORWARDER_PLIST"
 
-# 7. Optional Desktop upgrade shortcut
+# 6. Optional Desktop upgrade shortcut
 if [ -d "$HOME/Desktop" ]; then
   SHORTCUT="$HOME/Desktop/Upgrade Mac Bridge.command"
   cat > "$SHORTCUT" <<'EOF'
